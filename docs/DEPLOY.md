@@ -176,8 +176,8 @@ The IAM or security team supplies these items.
   aws iam get-role --role-name <name> --query Role.Arn --output text
   ```
 
-- [ ] **The deploy option**: with CloudFormation service roles (recommended), or direct. See
-      [step 3](#step-3-deploy-the-deployer-stack).
+- [ ] **The deploy option**: CloudFormation service roles (recommended), direct, or a deployer with administrator
+      rights that skips step 3. See [step 3](#step-3-deploy-the-deployer-stack).
 - [ ] Optional: a **role path** and a **permissions boundary**, if your organization requires them on new roles.
 - [ ] Optional: your own **KMS keys**. Without them, every resource is still encrypted, with keys that AWS manages.
       **Decide before the first deployment.** You cannot change the key of RDS, ElastiCache or EKS secrets later.
@@ -372,19 +372,41 @@ grep -nE '0123456789|fedcba98|-0(aaa|bbb|ccc|ddd|eee|fff)|111122223333|example\.
 **You need:** the parameter file from step 2, the deploy option, and `AWS_REGION` and `STACK_TAGS` set as in step 2
 item 4.
 
-The deployer stack (`templates/deployer.yaml`) creates the permissions of the people or pipelines that deploy
-the other stacks. Select one option:
+**What this step gives you.** Steps 4 to 6 create IAM roles, an EKS cluster, databases and other resources, so
+they need strong permissions. This step decides who holds those permissions. The deployer stack
+(`templates/deployer.yaml`) creates IAM roles and policies only. It creates no network, data or compute
+resources, and it costs nothing.
 
-| | Service roles (recommended, `UseServiceRoles=true`) | Direct (`UseServiceRoles=false`) |
-|---|---|---|
-| Who creates the resources | CloudFormation, with the service roles `cfn-<Prefix>-iam` and `cfn-<Prefix>-infra` | The deployers, with their own permissions |
-| What a deployer can do | Only start, monitor and delete its own stacks | Everything that its stacks do, also outside CloudFormation |
-| Policies for the IAM stack deployer | `<Prefix>-call-iam-stack` | `<Prefix>-deploy-iam-stack` |
-| Policies for the base and cluster deployer | `<Prefix>-call-infra-stacks` | `<Prefix>-deploy-infra-core`, `-network` and `-data` |
+The deployer stack does two things:
+
+- It writes the exact permissions that steps 4 to 6 need, as customer managed policies. Each policy is limited to
+  the resources of one `Prefix`. For example, the IAM stack policy can change only roles named `<Prefix>-*`.
+- With service roles, it also creates two roles that only CloudFormation can use: `cfn-<Prefix>-iam` for step 4,
+  and `cfn-<Prefix>-infra` for steps 5 and 6.
+
+Select one option:
+
+| | A. Service roles (recommended) | B. Direct | C. Skip this step |
+|---|---|---|---|
+| Use it when | The deployers must not hold broad permissions | You want limited policies, without service roles | The deployer of steps 4 to 6 already has administrator rights |
+| Setting | `UseServiceRoles=true` (default) | `UseServiceRoles=false` | Do not deploy the deployer stack |
+| Who creates the resources of steps 4 to 6 | CloudFormation, with the service roles | The deployers, with the policies of this stack | The deployer, with its administrator rights |
+| What a deployer can do | Only start, monitor and delete its own stacks | Everything that its stacks do, also outside CloudFormation | Everything in the account |
+| Policies for the IAM stack deployer | `<Prefix>-call-iam-stack` | `<Prefix>-deploy-iam-stack` | None |
+| Policies for the base and cluster deployer | `<Prefix>-call-infra-stacks` | `<Prefix>-deploy-infra-core`, `-network` and `-data` | None |
+| Who can update or delete the stacks later | A principal with the `call` policy. CloudFormation keeps the service role of each stack. | A principal with the `deploy` policies | An administrator |
+| `IAM_SERVICE_ROLE_ARN` and `INFRA_SERVICE_ROLE_ARN` in steps 4 to 6 | Set them | Leave them unset | Leave them unset |
+
+With options A and B, the IAM team and the platform team can work separately. The platform team deploys the base
+and cluster stacks, but it cannot create or change IAM roles. With option A, CloudTrail also shows the service
+role as the principal that made each change.
+
+With option C, go to [step 4](#step-4-deploy-the-iam-stack). CloudFormation then creates every resource with the
+deployer's own credentials. An administrator also creates the service-linked roles automatically.
 
 [REFERENCE.md, Deployer permissions](REFERENCE.md#deployer-permissions) explains each policy.
 
-**Do:**
+**Do** (options A and B):
 
 1. Add the deployer settings to the parameter file. All are optional:
 
@@ -428,7 +450,7 @@ and `InfraServiceRoleArn` to the teams that do steps 4 to 6.
 
 **Who:** the IAM team, as the IAM stack deployer.
 
-**You need:** the deployer stack (step 3), the parameter file, `AWS_REGION` and `STACK_TAGS` (step 2 item 4), and
+**You need:** the deployer stack (step 3, options A and B), the parameter file, `AWS_REGION` and `STACK_TAGS` (step 2 item 4), and
 `IamServiceRoleArn` (service roles only).
 
 If your company requires a permissions boundary on new roles, set `PermissionsBoundaryArn` in the parameter file.
@@ -1140,9 +1162,9 @@ Delete in the reverse sequence. Some resources stay on purpose, so that you do n
 3. If `DeletionProtection=true`, set it to `false` in the parameter file. Then deploy the base stack and the
    cluster stack again. Deletion protection stops the deletion of RDS and the ALB.
 
-4. Delete the stacks: cluster, base, IAM, and the deployer stack last. CloudFormation remembers the service role
-   of each stack, so you do not set the role ARNs again. The deployer stack holds those service roles, so delete it
-   only after the other stacks are gone.
+4. Delete the stacks: cluster, base, IAM, and the deployer stack last (if you skipped step 3, there is no deployer
+   stack). CloudFormation remembers the service role of each stack, so you do not set the role ARNs again. The
+   deployer stack holds those service roles, so delete it only after the other stacks are gone.
 
    ```bash
    for s in cluster base iam deployer; do

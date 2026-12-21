@@ -501,6 +501,8 @@ Then skip DEPLOY.md step 4. The cluster stack works without change.
 
 The deployer stack (`<Prefix>-deployer`, `templates/deployer.yaml`) creates the permissions of the people or
 pipelines that deploy the IAM, base and cluster stacks. An IAM administrator deploys it once (DEPLOY.md step 3).
+It is optional: a deployer with administrator rights can skip it and deploy the other stacks with its own
+permissions (DEPLOY.md step 3, option C).
 
 ### The policies
 
