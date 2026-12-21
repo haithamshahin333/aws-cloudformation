@@ -1,0 +1,142 @@
+# LangSmith Helm values for the infrastructure that these CloudFormation stacks build.
+# Chart: langsmith 0.18.20, from https://langchain-ai.github.io/helm.
+#
+# This file has six placeholders: ${IMAGE_REGISTRY}, ${AWS_REGION}, ${LS_HOSTNAME}, ${LS_ADMIN_EMAIL},
+# ${BLOB_BUCKET} and ${SMITHDB_BUCKET}. docs/DEPLOY.md (step 9) fills them in with envsubst and writes
+# build/values.yaml.
+#
+# This file has no secrets. The values refer to Kubernetes Secrets by name. docs/DEPLOY.md (step 8) creates
+# those Secrets.
+#
+# Two changes depend on your cluster stack parameters:
+#   EnableEnvoyGateway=false  ->  set gateway.enabled to false.
+#   EnableSandboxes=false     ->  set sandboxes.enabled to false.
+
+config:
+  hostname: https://${LS_HOSTNAME}
+  # The first LangSmith admin. Use a real email domain. LangSmith rejects special-use domains such as .local.
+  initialOrgAdminEmail: ${LS_ADMIN_EMAIL}
+  # Secret "langsmith-config": license key, API key salt, JWT secret, first admin password and the sandbox
+  # callback signing key.
+  existingSecretName: langsmith-config
+  # Log in with email and password. To use SSO, see https://docs.langchain.com/langsmith/self-host-sso.
+  authType: mixed
+  basicAuth:
+    enabled: true
+  blobStorage:
+    engine: S3
+    bucketName: ${BLOB_BUCKET}
+    apiURL: https://s3.${AWS_REGION}.amazonaws.com
+    # No access keys: the pods use their Pod Identity role.
+    external:
+      enabled: true
+
+# Pod Identity does not set the region in the pods, and the AWS clients need it. The Go services read
+# AWS_REGION. The Python services (for the Postgres and Redis IAM tokens) read only AWS_DEFAULT_REGION.
+commonEnv:
+  - { name: AWS_REGION, value: "${AWS_REGION}" }
+  - { name: AWS_DEFAULT_REGION, value: "${AWS_REGION}" }
+aceBackend:
+  deployment:
+    extraEnv:
+      - { name: AWS_REGION, value: "${AWS_REGION}" }
+      - { name: AWS_DEFAULT_REGION, value: "${AWS_REGION}" }
+playground:
+  deployment:
+    extraEnv:
+      - { name: AWS_REGION, value: "${AWS_REGION}" }
+      - { name: AWS_DEFAULT_REGION, value: "${AWS_REGION}" }
+
+# The images come from your internal registry, not from Docker Hub. The chart puts the registry in front of
+# each image path, for example ${IMAGE_REGISTRY}/docker.io/langchain/langsmith-backend:<tag>.
+# See docs/DEPLOY.md, "Container images".
+images:
+  registry: ${IMAGE_REGISTRY}
+  # If your registry needs credentials, create a pull Secret in the namespace langsmith and name it here.
+  # imagePullSecrets:
+  #   - name: <pull-secret>
+
+# The ALB sends traffic to Envoy Gateway, and Envoy Gateway sends it to the frontend.
+# The frontend needs no load balancer of its own.
+frontend:
+  service:
+    type: ClusterIP
+gateway:
+  enabled: true
+  name: langsmith
+  namespace: langsmith
+
+# Core PostgreSQL and Redis use IAM authentication. Each Secret holds one key, connection_url, with a user name
+# and no password.
+postgres:
+  external:
+    enabled: true
+    existingSecretName: langsmith-postgres
+    iamAuthProvider: aws
+redis:
+  external:
+    enabled: true
+    existingSecretName: langsmith-redis
+    iamAuthProvider: aws
+
+# SmithDB stores and queries the traces. ClickHouse is not used.
+clickhouse:
+  enabled: false
+smithdb:
+  enabled: true
+  langsmith:
+    ingestion:
+      enabled: true
+    query:
+      enabled: true
+  # unified = one SmithDB pod on the one SmithDB node (4 CPU, 16 GiB, 100 GiB cache at the small tier).
+  # For a larger tier, also raise SmithdbInstanceType. See docs/REFERENCE.md, "Sizing".
+  topology: unified
+  resourceTier: small
+  cache:
+    storageClassName: gp3-encrypted
+  config:
+    # Secret "langsmith-smithdb": keys host, database and username of the metastore.
+    existingSecretName: langsmith-smithdb
+    metastore:
+      hostSecretKey: host
+      databaseSecretKey: database
+      usernameSecretKey: username
+      iamAuthProvider: aws
+      useSsl: true
+    objectStore:
+      type: s3
+      bucket: ${SMITHDB_BUCKET}
+      s3:
+        region: ${AWS_REGION}
+  # Run SmithDB on the SmithDB node group.
+  unified:
+    deployment:
+      # The SmithDB node has room for one SmithDB pod, so an update stops the old pod first.
+      # (null removes the chart's default rollingUpdate settings.)
+      strategy:
+        type: Recreate
+        rollingUpdate: null
+      nodeSelector:
+        langsmith-nodepool/smithdb: "true"
+      tolerations:
+        - key: langsmith-nodepool/smithdb
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+
+sandboxes:
+  enabled: true
+  juicefs:
+    # Secret "juicefs-config": keys name, metaurl, storage and bucket.
+    existingSecretName: juicefs-config
+  sandboxHost:
+    deployment:
+      nodeSelector:
+        sandbox.langsmith.com/host: "true"
+
+# Features that are not part of this installation. Turn them on later if you need them.
+insights:
+  enabled: false
+polly:
+  enabled: false

@@ -1,0 +1,689 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  LangSmith on AWS - base stack (<Prefix>-base). The network and data layer inside your VPC: the internal and
+  data-store security groups, optional VPC endpoints, RDS Postgres (core and SmithDB metastore),
+  ElastiCache Valkey and the blob and SmithDB buckets. Deploy it after the IAM stack and before the cluster stack.
+  The cluster stack imports one export: <Prefix>-InternalSecurityGroupId.
+
+Metadata:
+  # W1030 is a false positive here: cfn-lint checks an !If branch with the parameter's blank default, but each
+  # branch that uses an Existing*SecurityGroupId runs only when that parameter is set.
+  cfn-lint: { config: { ignore_checks: [W1030] } }
+
+Parameters:
+  # ---------------------------------------------------------------- identity and network (bring your own VPC)
+  Prefix:
+    Type: String
+    AllowedPattern: "^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){1,14}$"
+    ConstraintDescription: 2-15 lowercase letters, digits or single hyphens; starts with a letter.
+    Description: Names every resource. Use the same Prefix for every stack.
+  VpcId: { Type: AWS::EC2::VPC::Id }
+  NodeSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets for nodes and pods, one per AZ in 2-3 AZs. The interface endpoints go here too.
+  DataSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets in 2-3 AZs for RDS and ElastiCache. May equal NodeSubnetIds.
+  RouteTableIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Route tables of the node subnets, for the S3 gateway endpoint. Only for CreateVpcEndpoints=true.
+  AdminCidr:
+    Type: String
+    Default: ""
+    Description: CIDR allowed to reach the private EKS API and the VPC endpoints on 443 (CI runner, bastion).
+  AdminPrefixListId:
+    Type: String
+    Default: ""
+    Description: Managed prefix list allowed to reach the private EKS API and the VPC endpoints on 443.
+  CreateVpcEndpoints:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: true = create the S3 gateway endpoint and the interface endpoints. false = your network team supplies them.
+  EnableSsmOnNodes:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Must match the IAM stack. Adds the SSM endpoints when CreateVpcEndpoints=true.
+
+  # ---------------------------------------------------------------- security groups (optional)
+  # Blank = this stack creates the group and its inbound rules. Set = this stack attaches your group and adds no
+  # rules to it: your network team owns its rules (docs/REFERENCE.md, "Security groups").
+  ExistingInternalSecurityGroupId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(sg-([0-9a-f]{8}|[0-9a-f]{17}))?$"
+    Description: Your group for the EKS control plane, all nodes and their pods. Set the same value for the base and cluster stacks.
+  ExistingPostgresSecurityGroupId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(sg-([0-9a-f]{8}|[0-9a-f]{17}))?$"
+    Description: Your group for both RDS instances.
+  ExistingRedisSecurityGroupId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(sg-([0-9a-f]{8}|[0-9a-f]{17}))?$"
+    Description: Your group for the core Valkey cache.
+  ExistingEndpointSecurityGroupId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(sg-([0-9a-f]{8}|[0-9a-f]{17}))?$"
+    Description: Your group for the interface VPC endpoints. Only for CreateVpcEndpoints=true.
+
+  # ---------------------------------------------------------------- encryption and versions
+  DataKmsKeyArn: { Type: String, Default: "", Description: "Your KMS key for all data. Blank = AWS managed keys (SSE-S3, aws/rds, aws/secretsmanager, service defaults)." }
+  PostgresEngineVersion: { Type: String, Default: "18", AllowedPattern: "^[0-9]+$", Description: "Major version. SmithDB needs 18 or later." }
+  RedisEngineVersion: { Type: String, Default: "8.2", Description: "Valkey version." }
+
+  # ---------------------------------------------------------------- sizing (defaults = dev; params/prod.json has prod values)
+  PostgresInstanceClass: { Type: String, Default: db.t4g.large }
+  PostgresStorageGiB: { Type: Number, Default: 50 }
+  PostgresMaxStorageGiB: { Type: Number, Default: 200 }
+  MetastoreInstanceClass: { Type: String, Default: db.t4g.medium }
+  MetastoreStorageGiB: { Type: Number, Default: 50 }
+  MetastoreMaxStorageGiB: { Type: Number, Default: 100 }
+  PostgresMultiAz: { Type: String, Default: "false", AllowedValues: ["true", "false"] }
+  BackupRetentionDays: { Type: Number, Default: 1, Description: "RDS backups and ElastiCache snapshots." }
+  DeletionProtection: { Type: String, Default: "false", AllowedValues: ["true", "false"], Description: "RDS (and the ALB in the cluster stack)." }
+  RedisNodeType: { Type: String, Default: cache.t4g.medium }
+  RedisNodes: { Type: String, Default: "1", AllowedValues: ["1", "2", "3"], Description: "1 = no replica; 2+ = Multi-AZ failover." }
+  LogRetentionDays: { Type: Number, Default: 30, Description: "RDS log groups (and the EKS log group in the cluster stack)." }
+
+Rules:
+  # The S3 gateway endpoint attaches to the node subnets' route tables.
+  VpcEndpointInputsGiven:
+    RuleCondition: !Equals [!Ref CreateVpcEndpoints, "true"]
+    Assertions:
+      - Assert: !Not [!EachMemberEquals [!Ref RouteTableIds, ""]]
+        AssertDescription: CreateVpcEndpoints=true needs RouteTableIds.
+
+Conditions:
+  HasDataKmsKey: !Not [!Equals [!Ref DataKmsKeyArn, ""]]
+  EndpointsOn: !Equals [!Ref CreateVpcEndpoints, "true"]
+  SsmEndpointsOn: !And [!Condition EndpointsOn, !Equals [!Ref EnableSsmOnNodes, "true"]]
+  AdminCidrGiven: !Not [!Equals [!Ref AdminCidr, ""]]
+  AdminPrefixListGiven: !Not [!Equals [!Ref AdminPrefixListId, ""]]
+  # Each group is created (with its rules) only when you do not supply your own.
+  CreateInternalGroup: !Equals [!Ref ExistingInternalSecurityGroupId, ""]
+  CreatePostgresGroup: !Equals [!Ref ExistingPostgresSecurityGroupId, ""]
+  CreateRedisGroup: !Equals [!Ref ExistingRedisSecurityGroupId, ""]
+  CreateEndpointGroup: !And [!Condition EndpointsOn, !Equals [!Ref ExistingEndpointSecurityGroupId, ""]]
+  InternalFromAdminCidr: !And [!Condition CreateInternalGroup, !Condition AdminCidrGiven]
+  InternalFromAdminPrefixList: !And [!Condition CreateInternalGroup, !Condition AdminPrefixListGiven]
+  EndpointsFromAdminCidr: !And [!Condition CreateEndpointGroup, !Condition AdminCidrGiven]
+  EndpointsFromAdminPrefixList: !And [!Condition CreateEndpointGroup, !Condition AdminPrefixListGiven]
+  MultiAzOn: !Equals [!Ref PostgresMultiAz, "true"]
+  DeletionProtectionOn: !Equals [!Ref DeletionProtection, "true"]
+  RedisMultiNode: !Not [!Equals [!Ref RedisNodes, "1"]]
+
+Resources:
+  # ================================================================ security groups
+  # Outbound traffic is allowed (the AWS default); egress control is your central firewall or NACLs.
+  # The ALB and JuiceFS groups are in the cluster stack, next to what uses them.
+
+  # The EKS control-plane network interfaces, the general, SmithDB and sandbox nodes, and every pod on them
+  # (VPC CNI gives pods the node's groups). Like the EKS default cluster security group.
+  InternalSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateInternalGroup
+    Properties:
+      GroupDescription: !Sub "${Prefix} EKS control plane and all nodes"
+      VpcId: !Ref VpcId
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-internal" }]
+
+  # All traffic between the control plane, the nodes and the pods.
+  InternalFromInternalRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: CreateInternalGroup
+    Properties:
+      Description: Control plane, nodes and pods to each other
+      GroupId: !Ref InternalSecurityGroup
+      IpProtocol: "-1"
+      SourceSecurityGroupId: !Ref InternalSecurityGroup
+
+  # Platform team (one CIDR) to the Kubernetes API.
+  InternalFromAdminCidrRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: InternalFromAdminCidr
+    Properties:
+      Description: Admins to Kubernetes API
+      GroupId: !Ref InternalSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      CidrIp: !Ref AdminCidr
+
+  # Platform team (prefix list) to the Kubernetes API.
+  InternalFromAdminPrefixListRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: InternalFromAdminPrefixList
+    Properties:
+      Description: Admins to Kubernetes API
+      GroupId: !Ref InternalSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourcePrefixListId: !Ref AdminPrefixListId
+
+  # Core Postgres and the SmithDB metastore.
+  PostgresSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreatePostgresGroup
+    Properties:
+      GroupDescription: !Sub "${Prefix} RDS Postgres (core and SmithDB metastore)"
+      VpcId: !Ref VpcId
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-postgres" }]
+
+  # LangSmith and SmithDB pods to Postgres.
+  PostgresFromInternalRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: CreatePostgresGroup
+    Properties:
+      Description: LangSmith and SmithDB pods to Postgres
+      GroupId: !Ref PostgresSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !If [CreateInternalGroup, !Ref InternalSecurityGroup, !Ref ExistingInternalSecurityGroupId]
+
+  # Core Valkey.
+  RedisSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateRedisGroup
+    Properties:
+      GroupDescription: !Sub "${Prefix} ElastiCache core"
+      VpcId: !Ref VpcId
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-redis" }]
+
+  # LangSmith pods to core Valkey.
+  RedisFromInternalRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: CreateRedisGroup
+    Properties:
+      Description: LangSmith pods to core Redis
+      GroupId: !Ref RedisSecurityGroup
+      IpProtocol: tcp
+      FromPort: 6379
+      ToPort: 6379
+      SourceSecurityGroupId: !If [CreateInternalGroup, !Ref InternalSecurityGroup, !Ref ExistingInternalSecurityGroupId]
+
+  # Interface VPC endpoints (only when this stack creates them).
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateEndpointGroup
+    Properties:
+      GroupDescription: !Sub "${Prefix} interface VPC endpoints"
+      VpcId: !Ref VpcId
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-endpoints" }]
+
+  # Nodes and pods to interface endpoints.
+  EndpointFromInternalRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: CreateEndpointGroup
+    Properties:
+      Description: Nodes and pods to AWS APIs
+      GroupId: !Ref EndpointSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !If [CreateInternalGroup, !Ref InternalSecurityGroup, !Ref ExistingInternalSecurityGroupId]
+
+  # Admins (one CIDR) to interface endpoints. The endpoints use private DNS, so an admin machine inside the VPC
+  # reaches STS, EKS and Secrets Manager through them.
+  EndpointFromAdminCidrRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: EndpointsFromAdminCidr
+    Properties:
+      Description: Admins to AWS APIs
+      GroupId: !Ref EndpointSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      CidrIp: !Ref AdminCidr
+
+  # Admins (prefix list) to interface endpoints.
+  EndpointFromAdminPrefixListRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: EndpointsFromAdminPrefixList
+    Properties:
+      Description: Admins to AWS APIs
+      GroupId: !Ref EndpointSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourcePrefixListId: !Ref AdminPrefixListId
+
+  # ================================================================ VPC endpoints (CreateVpcEndpoints=true)
+  # For a private VPC with no internet path. Leave CreateVpcEndpoints off when the endpoints are centralized
+  # (shared-services VPC) or the VPC is shared (RAM). Delete any endpoint below that your VPC already has.
+
+  # S3 (gateway, free): ECR image layers and all bucket traffic.
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds: !Ref RouteTableIds
+
+  # ecr.api: image pulls (ECR API).
+  EcrApiEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.api"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # ecr.dkr: image pulls (registry).
+  EcrDkrEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.dkr"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # ec2: VPC CNI and node bootstrap.
+  Ec2Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ec2"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # sts: SDK credential paths, ALB controller.
+  StsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.sts"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # eks: node join, ALB controller.
+  EksEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.eks"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # eks-auth: Pod Identity: every workload role gets credentials here.
+  EksAuthEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.eks-auth"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # elasticloadbalancing: ALB controller (TargetGroupBinding).
+  ElasticLoadBalancingEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.elasticloadbalancing"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # logs: logs shipped from nodes.
+  LogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.logs"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # kms: SSE-KMS calls from SDKs.
+  KmsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.kms"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # autoscaling: cluster-autoscaler.
+  AutoscalingEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.autoscaling"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # secretsmanager: the admin machine reads the RDS master passwords and the JuiceFS password (DEPLOY.md step 8).
+  SecretsManagerEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: EndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.secretsmanager"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # ssm: Session Manager to nodes.
+  SsmEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: SsmEndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssm"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # ssmmessages: Session Manager to nodes.
+  SsmMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: SsmEndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssmmessages"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # ec2messages: Session Manager to nodes.
+  Ec2MessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: SsmEndpointsOn
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ec2messages"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref NodeSubnetIds
+      SecurityGroupIds: [!If [CreateEndpointGroup, !Ref EndpointSecurityGroup, !Ref ExistingEndpointSecurityGroupId]]
+
+  # ================================================================ Postgres
+
+  # Where both Postgres instances live.
+  PostgresSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub "${Prefix} LangSmith Postgres"
+      SubnetIds: !Ref DataSubnetIds
+
+  # Refuse non-TLS connections (IAM auth needs TLS anyway).
+  PostgresParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: !Sub "${Prefix} LangSmith Postgres (TLS only)"
+      Family: !Sub "postgres${PostgresEngineVersion}"
+      Parameters:
+        rds.force_ssl: "1"
+
+  # Created before the instances so the RDS log groups get a retention period (and your key, if given).
+  CorePostgresLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/rds/instance/${Prefix}-core/postgresql"
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasDataKmsKey, !Ref DataKmsKeyArn, !Ref AWS::NoValue]
+
+  # Same for the metastore.
+  MetastorePostgresLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/rds/instance/${Prefix}-metastore/postgresql"
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasDataKmsKey, !Ref DataKmsKeyArn, !Ref AWS::NoValue]
+
+  # LangSmith core database. Pods connect as IAM user "langsmith" (DEPLOY.md step 8 creates it:
+  # CREATE USER langsmith; GRANT rds_iam TO langsmith;). The master password lives in Secrets Manager.
+  CorePostgres:
+    Type: AWS::RDS::DBInstance
+    DependsOn: CorePostgresLogGroup
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub "${Prefix}-core"
+      Engine: postgres
+      EngineVersion: !Ref PostgresEngineVersion
+      DBInstanceClass: !Ref PostgresInstanceClass
+      DBName: langsmith
+      MasterUsername: lsadmin
+      ManageMasterUserPassword: true
+      MasterUserSecret:
+        KmsKeyId: !If [HasDataKmsKey, !Ref DataKmsKeyArn, !Ref AWS::NoValue]
+      EnableIAMDatabaseAuthentication: true
+      AllocatedStorage: !Ref PostgresStorageGiB
+      MaxAllocatedStorage: !Ref PostgresMaxStorageGiB
+      StorageType: gp3
+      StorageEncrypted: true
+      KmsKeyId: !If [HasDataKmsKey, !Ref DataKmsKeyArn, !Ref AWS::NoValue]
+      MultiAZ: !If [MultiAzOn, true, false]
+      DBSubnetGroupName: !Ref PostgresSubnetGroup
+      VPCSecurityGroups: [!If [CreatePostgresGroup, !Ref PostgresSecurityGroup, !Ref ExistingPostgresSecurityGroupId]]
+      DBParameterGroupName: !Ref PostgresParameterGroup
+      PubliclyAccessible: false
+      BackupRetentionPeriod: !Ref BackupRetentionDays
+      DeletionProtection: !If [DeletionProtectionOn, true, false]
+      CopyTagsToSnapshot: true
+      AutoMinorVersionUpgrade: true
+      EnableCloudwatchLogsExports: [postgresql]
+
+  # SmithDB metastore: a dedicated, empty database, as SmithDB requires. Pods connect as IAM user "smithdb".
+  MetastorePostgres:
+    Type: AWS::RDS::DBInstance
+    DependsOn: MetastorePostgresLogGroup
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub "${Prefix}-metastore"
+      Engine: postgres
+      EngineVersion: !Ref PostgresEngineVersion
+      DBInstanceClass: !Ref MetastoreInstanceClass
+      DBName: smithdb
+      MasterUsername: lsadmin
+      ManageMasterUserPassword: true
+      MasterUserSecret:
+        KmsKeyId: !If [HasDataKmsKey, !Ref DataKmsKeyArn, !Ref AWS::NoValue]
+      EnableIAMDatabaseAuthentication: true
+      AllocatedStorage: !Ref MetastoreStorageGiB
+      MaxAllocatedStorage: !Ref MetastoreMaxStorageGiB
+      StorageType: gp3
+      StorageEncrypted: true
+      KmsKeyId: !If [HasDataKmsKey, !Ref DataKmsKeyArn, !Ref AWS::NoValue]
+      MultiAZ: !If [MultiAzOn, true, false]
+      DBSubnetGroupName: !Ref PostgresSubnetGroup
+      VPCSecurityGroups: [!If [CreatePostgresGroup, !Ref PostgresSecurityGroup, !Ref ExistingPostgresSecurityGroupId]]
+      DBParameterGroupName: !Ref PostgresParameterGroup
+      PubliclyAccessible: false
+      BackupRetentionPeriod: !Ref BackupRetentionDays
+      DeletionProtection: !If [DeletionProtectionOn, true, false]
+      CopyTagsToSnapshot: true
+      AutoMinorVersionUpgrade: true
+      EnableCloudwatchLogsExports: [postgresql]
+
+  # ================================================================ core Valkey
+
+  # Where the core cache lives.
+  RedisSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: !Sub "${Prefix} LangSmith core cache"
+      SubnetIds: !Ref DataSubnetIds
+
+  # LangSmith pods connect as this IAM user (user ID and name must match, lowercase).
+  CoreAppUser:
+    Type: AWS::ElastiCache::User
+    Properties:
+      UserId: !Sub "${Prefix}-app"
+      UserName: !Sub "${Prefix}-app"
+      Engine: valkey
+      AccessString: "on ~* &* +@all"
+      AuthenticationMode: { Type: iam }
+
+  # Who may connect to the core cache.
+  CoreUserGroup:
+    Type: AWS::ElastiCache::UserGroup
+    Properties:
+      UserGroupId: !Sub "${Prefix}-core"
+      Engine: valkey
+      UserIds: [!Ref CoreAppUser]
+
+  # LangSmith core cache. Cluster mode stays disabled: the chart uses several Redis DB indexes.
+  CoreRedis:
+    Type: AWS::ElastiCache::ReplicationGroup
+    DeletionPolicy: Delete
+    Properties:
+      ReplicationGroupId: !Sub "${Prefix}-core"
+      ReplicationGroupDescription: !Sub "${Prefix} LangSmith core cache"
+      Engine: valkey
+      EngineVersion: !Ref RedisEngineVersion
+      CacheNodeType: !Ref RedisNodeType
+      ClusterMode: disabled
+      NumCacheClusters: !Ref RedisNodes
+      AutomaticFailoverEnabled: !If [RedisMultiNode, true, false]
+      MultiAZEnabled: !If [RedisMultiNode, true, false]
+      CacheSubnetGroupName: !Ref RedisSubnetGroup
+      SecurityGroupIds: [!If [CreateRedisGroup, !Ref RedisSecurityGroup, !Ref ExistingRedisSecurityGroupId]]
+      UserGroupIds: [!Ref CoreUserGroup]
+      TransitEncryptionEnabled: true
+      AtRestEncryptionEnabled: true
+      KmsKeyId: !If [HasDataKmsKey, !Ref DataKmsKeyArn, !Ref AWS::NoValue]
+      SnapshotRetentionLimit: !Ref BackupRetentionDays
+      AutoMinorVersionUpgrade: true
+      Port: 6379
+
+  # ================================================================ S3
+
+  # LangSmith trace payloads and attachments. ttl_s/ and ttl_l/ match LangSmith's short and long retention.
+  BlobBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${Prefix}-${AWS::AccountId}-${AWS::Region}-blob"
+      OwnershipControls: { Rules: [{ ObjectOwnership: BucketOwnerEnforced }] }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          # Your key (SSE-KMS), or S3 managed keys (SSE-S3) when DataKmsKeyArn is blank.
+          - ServerSideEncryptionByDefault: !If
+              - HasDataKmsKey
+              - { SSEAlgorithm: "aws:kms", KMSMasterKeyID: !Ref DataKmsKeyArn }
+              - { SSEAlgorithm: AES256 }
+            BucketKeyEnabled: !If [HasDataKmsKey, true, !Ref AWS::NoValue]
+      LifecycleConfiguration:
+        Rules:
+          - { Id: ttl-short, Status: Enabled, Prefix: ttl_s/, ExpirationInDays: 14 }
+          - { Id: ttl-long, Status: Enabled, Prefix: ttl_l/, ExpirationInDays: 400 }
+          - { Id: abort-incomplete-uploads, Status: Enabled, AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 } }
+
+  # Refuse requests that do not use TLS.
+  BlobBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BlobBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt BlobBucket.Arn, !Sub "${BlobBucket.Arn}/*"]
+            Condition: { Bool: { aws:SecureTransport: "false" } }
+
+  # SmithDB trace data. SmithDB manages its own objects, so only incomplete uploads expire.
+  SmithdbBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${Prefix}-${AWS::AccountId}-${AWS::Region}-smithdb"
+      OwnershipControls: { Rules: [{ ObjectOwnership: BucketOwnerEnforced }] }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          # Your key (SSE-KMS), or S3 managed keys (SSE-S3) when DataKmsKeyArn is blank.
+          - ServerSideEncryptionByDefault: !If
+              - HasDataKmsKey
+              - { SSEAlgorithm: "aws:kms", KMSMasterKeyID: !Ref DataKmsKeyArn }
+              - { SSEAlgorithm: AES256 }
+            BucketKeyEnabled: !If [HasDataKmsKey, true, !Ref AWS::NoValue]
+      LifecycleConfiguration:
+        Rules:
+          - { Id: abort-incomplete-uploads, Status: Enabled, AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 } }
+
+  # Refuse requests that do not use TLS.
+  SmithdbBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SmithdbBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt SmithdbBucket.Arn, !Sub "${SmithdbBucket.Arn}/*"]
+            Condition: { Bool: { aws:SecureTransport: "false" } }
+
+Outputs:
+  # Read by the cluster stack (Fn::ImportValue). While the cluster stack exists, this value cannot change
+  # and this stack cannot be deleted. Delete the cluster stack first.
+  InternalSecurityGroupId:
+    Value: !If [CreateInternalGroup, !Ref InternalSecurityGroup, !Ref ExistingInternalSecurityGroupId]
+    Export: { Name: !Sub "${Prefix}-InternalSecurityGroupId" }
+  # For the Helm install (DEPLOY.md steps 8 to 11).
+  PostgresEndpoint: { Value: !GetAtt CorePostgres.Endpoint.Address }
+  PostgresMasterSecretArn: { Value: !GetAtt CorePostgres.MasterUserSecret.SecretArn }
+  MetastoreEndpoint: { Value: !GetAtt MetastorePostgres.Endpoint.Address }
+  MetastoreMasterSecretArn: { Value: !GetAtt MetastorePostgres.MasterUserSecret.SecretArn }
+  RedisEndpoint: { Value: !GetAtt CoreRedis.PrimaryEndPoint.Address }
+  RedisIamUser: { Value: !Sub "${Prefix}-app" }
+  BlobBucketName: { Value: !Ref BlobBucket }
+  SmithdbBucketName: { Value: !Ref SmithdbBucket }

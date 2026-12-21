@@ -1,0 +1,643 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  LangSmith on AWS - deployer stack (<Prefix>-deployer). The permissions that deploy the other three stacks:
+  customer managed policies and, by default, two CloudFormation service roles. The IAM team deploys it once,
+  with administrator rights, before the IAM stack. docs/REFERENCE.md explains each statement.
+
+Parameters:
+  Prefix:
+    Type: String
+    AllowedPattern: "^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){1,14}$"
+    ConstraintDescription: 2-15 lowercase letters, digits or single hyphens; starts with a letter.
+    Description: Use the same Prefix for every stack.
+  RolePath:
+    Type: String
+    Default: /
+    AllowedPattern: "^/([A-Za-z0-9_+=,.@-]+/)*$"
+    Description: IAM path of the LangSmith roles and the service roles. Must match RolePath of the IAM stack.
+  UseServiceRoles:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      true = CloudFormation creates the resources with the service roles cfn-<Prefix>-iam and cfn-<Prefix>-infra;
+      the deployers only start their stacks. false = the deployers create the resources with their own permissions.
+  IamDeployerRoleName:
+    Type: String
+    Default: ""
+    Description: Optional. Existing role (name only) that deploys the IAM stack. Blank = attach the policy yourself.
+  InfraDeployerRoleName:
+    Type: String
+    Default: ""
+    Description: Optional. Existing role (name only) that deploys the base and cluster stacks. Blank = attach the policies yourself.
+
+Conditions:
+  ServiceRoles: !Equals [!Ref UseServiceRoles, "true"]
+  Direct: !Not [!Condition ServiceRoles]
+  IamDeployerGiven: !Not [!Equals [!Ref IamDeployerRoleName, ""]]
+  InfraDeployerGiven: !Not [!Equals [!Ref InfraDeployerRoleName, ""]]
+  AttachIamDirect: !And [!Condition Direct, !Condition IamDeployerGiven]
+  AttachInfraDirect: !And [!Condition Direct, !Condition InfraDeployerGiven]
+
+Resources:
+  # ================================================================ IAM stack (<Prefix>-iam)
+
+  # Everything that creates the IAM stack: the 9 <Prefix>-* roles and their SSM parameters. Attached to the
+  # service role cfn-<Prefix>-iam, or (UseServiceRoles=false) to the IAM stack deployer.
+  IamStackPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${Prefix}-deploy-iam-stack"
+      Description: !Sub "Creates, updates and deletes the ${Prefix}-iam stack"
+      Roles: !If [AttachIamDirect, [!Ref IamDeployerRoleName], !Ref AWS::NoValue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: IamStackItself
+            Effect: Allow
+            Action:
+              - cloudformation:CreateStack
+              - cloudformation:UpdateStack
+              - cloudformation:DeleteStack
+              - cloudformation:CreateChangeSet
+              - cloudformation:DescribeChangeSet
+              - cloudformation:ExecuteChangeSet
+              - cloudformation:DeleteChangeSet
+              - cloudformation:DescribeStacks
+              - cloudformation:DescribeStackEvents
+              - cloudformation:DescribeStackResources
+              - cloudformation:GetTemplate
+              - cloudformation:ListStackResources
+              - cloudformation:TagResource
+            Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${Prefix}-iam/*"
+          - Sid: TemplateChecks
+            Effect: Allow
+            Action: [cloudformation:ValidateTemplate, cloudformation:GetTemplateSummary]
+            Resource: "*"
+          - Sid: ManageLangSmithRoles
+            Effect: Allow
+            Action:
+              - iam:CreateRole
+              - iam:DeleteRole
+              - iam:UpdateRole
+              - iam:UpdateAssumeRolePolicy
+              - iam:TagRole
+              - iam:UntagRole
+              - iam:PutRolePolicy
+              - iam:DeleteRolePolicy
+              - iam:PutRolePermissionsBoundary
+              - iam:DeleteRolePermissionsBoundary
+              - iam:DetachRolePolicy
+              - iam:UpdateRoleDescription
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-*"
+          - Sid: AttachOnlyTheseManagedPolicies
+            Effect: Allow
+            Action: iam:AttachRolePolicy
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-*"
+            Condition:
+              ArnEquals:
+                iam:PolicyARN:
+                  - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKSClusterPolicy"
+                  - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodePolicy"
+                  - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly"
+                  - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKS_CNI_Policy"
+                  - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+                  - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy"
+          - Sid: ReadLangSmithRoles
+            Effect: Allow
+            Action: [iam:GetRole, iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies, iam:ListRoleTags]
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-*"
+          - Sid: WriteRoleArnsToSsm
+            Effect: Allow
+            Action:
+              - ssm:PutParameter
+              - ssm:DeleteParameter
+              - ssm:GetParameter
+              - ssm:GetParameters
+              - ssm:AddTagsToResource
+              - ssm:RemoveTagsFromResource
+              - ssm:ListTagsForResource
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/langsmith/${Prefix}/iam/*"
+
+  # ================================================================ base and cluster stacks (<Prefix>-base, <Prefix>-cluster)
+  # Three policies, because one managed policy holds at most 6,144 characters. The infra deployer has no IAM
+  # write permission: it passes the 9 roles of the IAM stack and creates service-linked roles only.
+
+  # CloudFormation, SSM role parameters, role passing, EKS and log groups.
+  InfraCorePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${Prefix}-deploy-infra-core"
+      Description: !Sub "Creates the ${Prefix}-base and ${Prefix}-cluster stacks (1 of 3)"
+      Roles: !If [AttachInfraDirect, [!Ref InfraDeployerRoleName], !Ref AWS::NoValue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: InfraStacks
+            Effect: Allow
+            Action:
+              - cloudformation:CreateStack
+              - cloudformation:UpdateStack
+              - cloudformation:DeleteStack
+              - cloudformation:CreateChangeSet
+              - cloudformation:DescribeChangeSet
+              - cloudformation:ExecuteChangeSet
+              - cloudformation:DeleteChangeSet
+              - cloudformation:DescribeStacks
+              - cloudformation:DescribeStackEvents
+              - cloudformation:DescribeStackResources
+              - cloudformation:GetTemplate
+              - cloudformation:ListStackResources
+              - cloudformation:TagResource
+              - cloudformation:GetStackPolicy
+            Resource:
+              - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${Prefix}-base/*"
+              - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${Prefix}-cluster/*"
+          - Sid: TemplateChecks
+            Effect: Allow
+            Action: [cloudformation:ValidateTemplate, cloudformation:GetTemplateSummary]
+            Resource: "*"
+          - Sid: ReadRoleArnsFromIamStack
+            Effect: Allow
+            Action: [ssm:GetParameters, ssm:GetParameter]
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/langsmith/${Prefix}/iam/*"
+          - Sid: PassClusterAndNodeRolesToEks
+            Effect: Allow
+            Action: iam:PassRole
+            Resource:
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-cluster"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-node"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-sandbox-node"
+            Condition: { StringEquals: { iam:PassedToService: eks.amazonaws.com } }
+          - Sid: PassPodRolesToPodIdentity
+            Effect: Allow
+            Action: iam:PassRole
+            Resource:
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-app-pod"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-smithdb-pod"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-sandbox-host-pod"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-alb-controller"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-ebs-csi"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-cluster-autoscaler"
+            Condition: { StringEquals: { iam:PassedToService: [pods.eks.amazonaws.com, eks.amazonaws.com] } }
+          - Sid: ReadRoles
+            Effect: Allow
+            Action: [iam:GetRole, iam:ListAttachedRolePolicies]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${RolePath}${Prefix}-*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/*"
+          - Sid: FirstUseServiceLinkedRoles
+            Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/*"
+            Condition:
+              StringEquals:
+                iam:AWSServiceName:
+                  - eks.amazonaws.com
+                  - eks-nodegroup.amazonaws.com
+                  - rds.amazonaws.com
+                  - elasticache.amazonaws.com
+                  - elasticloadbalancing.amazonaws.com
+                  - autoscaling.amazonaws.com
+          - Sid: ListAccountReads
+            Effect: Allow
+            Action: [route53:ListHostedZones, iam:ListRoles]
+            Resource: "*"
+          - Sid: EksCreateCluster
+            Effect: Allow
+            Action: eks:CreateCluster
+            Resource: "*"
+          - Sid: EksClusterNamedPrefix
+            Effect: Allow
+            Action:
+              - eks:DeleteCluster
+              - eks:DescribeCluster
+              - eks:UpdateClusterConfig
+              - eks:UpdateClusterVersion
+              - eks:DescribeUpdate
+              - eks:ListUpdates
+              - eks:TagResource
+              - eks:UntagResource
+              - eks:CreateNodegroup
+              - eks:DeleteNodegroup
+              - eks:DescribeNodegroup
+              - eks:UpdateNodegroupConfig
+              - eks:UpdateNodegroupVersion
+              - eks:ListNodegroups
+              - eks:CreateAddon
+              - eks:DeleteAddon
+              - eks:DescribeAddon
+              - eks:UpdateAddon
+              - eks:ListAddons
+              - eks:CreateAccessEntry
+              - eks:DeleteAccessEntry
+              - eks:DescribeAccessEntry
+              - eks:UpdateAccessEntry
+              - eks:AssociateAccessPolicy
+              - eks:DisassociateAccessPolicy
+              - eks:ListAssociatedAccessPolicies
+              - eks:CreatePodIdentityAssociation
+              - eks:DeletePodIdentityAssociation
+              - eks:DescribePodIdentityAssociation
+              - eks:UpdatePodIdentityAssociation
+              - eks:ListPodIdentityAssociations
+              - eks:ActivateCertificateAuthority
+            Resource:
+              - !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/${Prefix}"
+              - !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:nodegroup/${Prefix}/*"
+              - !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:addon/${Prefix}/*"
+              - !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:access-entry/${Prefix}/*"
+              - !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:podidentityassociation/${Prefix}/*"
+              - !Sub "arn:${AWS::Partition}:eks::aws:cluster-access-policy/*"
+          - Sid: EksCatalogReads
+            Effect: Allow
+            Action: [eks:DescribeAddonVersions, eks:DescribeAddonConfiguration]
+            Resource: "*"
+          - Sid: LogGroups
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:DeleteLogGroup
+              - logs:PutRetentionPolicy
+              - logs:DeleteRetentionPolicy
+              - logs:AssociateKmsKey
+              - logs:DisassociateKmsKey
+              - logs:TagResource
+              - logs:UntagResource
+              - logs:ListTagsForResource
+              - logs:DeleteDataProtectionPolicy
+              - logs:GetDataProtectionPolicy
+            Resource:
+              - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/eks/${Prefix}/*"
+              - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/rds/instance/${Prefix}-*"
+          - Sid: LogGroupReads
+            Effect: Allow
+            Action: [logs:DescribeLogGroups, logs:DescribeResourcePolicies, logs:DescribeIndexPolicies]
+            Resource: "*"
+
+  # Security groups, launch templates, VPC endpoints, node instances, the ALB and DNS records.
+  InfraNetworkPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${Prefix}-deploy-infra-network"
+      Description: !Sub "Creates the ${Prefix}-base and ${Prefix}-cluster stacks (2 of 3)"
+      Roles: !If [AttachInfraDirect, [!Ref InfraDeployerRoleName], !Ref AWS::NoValue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # EC2 creates cannot have a name scope.
+          - Sid: Ec2SecurityGroupsLaunchTemplatesEndpoints
+            Effect: Allow
+            Action:
+              - ec2:Describe*
+              - ec2:CreateSecurityGroup
+              - ec2:DeleteSecurityGroup
+              - ec2:AuthorizeSecurityGroupIngress
+              - ec2:RevokeSecurityGroupIngress
+              - ec2:CreateLaunchTemplate
+              - ec2:CreateLaunchTemplateVersion
+              - ec2:DeleteLaunchTemplate
+              - ec2:ModifyLaunchTemplate
+              - ec2:CreateVpcEndpoint
+              - ec2:DeleteVpcEndpoints
+              - ec2:ModifyVpcEndpoint
+              - ec2:CreateTags
+              - ec2:DeleteTags
+              - ec2:AuthorizeSecurityGroupEgress
+              - ec2:RevokeSecurityGroupEgress
+              - ec2:UpdateSecurityGroupRuleDescriptionsIngress
+              - ec2:UpdateSecurityGroupRuleDescriptionsEgress
+              - ec2:GetSecurityGroupsForVpc
+              - ec2:ValidateSecurityGroupQuotasForInterface
+            Resource: "*"
+          # Managed node groups start instances; only when CloudFormation makes the call.
+          - Sid: Ec2RunInstancesForNodeGroupsViaCloudFormation
+            Effect: Allow
+            Action: ec2:RunInstances
+            Resource: "*"
+            Condition: { StringEquals: { aws:CalledViaFirst: cloudformation.amazonaws.com } }
+          - Sid: LoadBalancerNamedPrefix
+            Effect: Allow
+            Action:
+              - elasticloadbalancing:CreateLoadBalancer
+              - elasticloadbalancing:DeleteLoadBalancer
+              - elasticloadbalancing:ModifyLoadBalancerAttributes
+              - elasticloadbalancing:SetSecurityGroups
+              - elasticloadbalancing:SetSubnets
+              - elasticloadbalancing:CreateTargetGroup
+              - elasticloadbalancing:DeleteTargetGroup
+              - elasticloadbalancing:ModifyTargetGroup
+              - elasticloadbalancing:ModifyTargetGroupAttributes
+              - elasticloadbalancing:CreateListener
+              - elasticloadbalancing:DeleteListener
+              - elasticloadbalancing:ModifyListener
+              - elasticloadbalancing:CreateRule
+              - elasticloadbalancing:DeleteRule
+              - elasticloadbalancing:ModifyRule
+              - elasticloadbalancing:AddTags
+              - elasticloadbalancing:RemoveTags
+              - elasticloadbalancing:ModifyListenerAttributes
+              - elasticloadbalancing:SetRulePriorities
+              - elasticloadbalancing:SetIpAddressType
+            Resource:
+              - !Sub "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/app/${Prefix}-*"
+              - !Sub "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/${Prefix}-*"
+              - !Sub "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener/app/${Prefix}-*"
+              - !Sub "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener-rule/app/${Prefix}-*"
+          - Sid: LoadBalancerReads
+            Effect: Allow
+            Action: elasticloadbalancing:Describe*
+            Resource: "*"
+          # Optional DNS records. Narrow hostedzone/* to your zone ID if you want.
+          - Sid: Route53RecordsOptional
+            Effect: Allow
+            Action: [route53:ChangeResourceRecordSets, route53:ListResourceRecordSets, route53:GetHostedZone, route53:GetChange]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:route53:::hostedzone/*"
+              - !Sub "arn:${AWS::Partition}:route53:::change/*"
+
+  # RDS, ElastiCache, the buckets, use of your own KMS keys (if set) and the generated secrets.
+  InfraDataPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      # W3037: cfn-lint does not know s3:GetBucketDefaultStorageClass yet. The S3 bucket handler calls it.
+      cfn-lint: { config: { ignore_checks: [W3037] } }
+    Properties:
+      ManagedPolicyName: !Sub "${Prefix}-deploy-infra-data"
+      Description: !Sub "Creates the ${Prefix}-base and ${Prefix}-cluster stacks (3 of 3)"
+      Roles: !If [AttachInfraDirect, [!Ref InfraDeployerRoleName], !Ref AWS::NoValue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Rds
+            Effect: Allow
+            Action:
+              - rds:CreateDBInstance
+              - rds:DeleteDBInstance
+              - rds:ModifyDBInstance
+              - rds:DescribeDBInstances
+              - rds:CreateDBSubnetGroup
+              - rds:DeleteDBSubnetGroup
+              - rds:ModifyDBSubnetGroup
+              - rds:DescribeDBSubnetGroups
+              - rds:CreateDBParameterGroup
+              - rds:DeleteDBParameterGroup
+              - rds:ModifyDBParameterGroup
+              - rds:DescribeDBParameterGroups
+              - rds:DescribeDBParameters
+              - rds:CreateDBSnapshot
+              - rds:DescribeDBSnapshots
+              - rds:AddTagsToResource
+              - rds:RemoveTagsFromResource
+              - rds:ListTagsForResource
+              - rds:DescribeDBClusters
+              - rds:DescribeDBClusterSnapshots
+              - rds:DescribeDBInstanceAutomatedBackups
+              - rds:RebootDBInstance
+              - rds:ResetDBParameterGroup
+            Resource: !Sub "arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:*"
+          - Sid: ElastiCache
+            Effect: Allow
+            Action:
+              - elasticache:CreateReplicationGroup
+              - elasticache:DeleteReplicationGroup
+              - elasticache:ModifyReplicationGroup
+              - elasticache:DescribeReplicationGroups
+              - elasticache:DescribeCacheClusters
+              - elasticache:CreateCacheSubnetGroup
+              - elasticache:DeleteCacheSubnetGroup
+              - elasticache:ModifyCacheSubnetGroup
+              - elasticache:DescribeCacheSubnetGroups
+              - elasticache:CreateCacheParameterGroup
+              - elasticache:DeleteCacheParameterGroup
+              - elasticache:ModifyCacheParameterGroup
+              - elasticache:DescribeCacheParameterGroups
+              - elasticache:DescribeCacheParameters
+              - elasticache:CreateUser
+              - elasticache:DeleteUser
+              - elasticache:ModifyUser
+              - elasticache:DescribeUsers
+              - elasticache:CreateUserGroup
+              - elasticache:DeleteUserGroup
+              - elasticache:ModifyUserGroup
+              - elasticache:DescribeUserGroups
+              - elasticache:AddTagsToResource
+              - elasticache:RemoveTagsFromResource
+              - elasticache:ListTagsForResource
+              - elasticache:CreateSnapshot
+              - elasticache:CreateCacheCluster
+              - elasticache:DeleteCacheCluster
+              - elasticache:IncreaseReplicaCount
+              - elasticache:DecreaseReplicaCount
+            Resource: !Sub "arn:${AWS::Partition}:elasticache:${AWS::Region}:${AWS::AccountId}:*"
+          # Bucket settings only. No object access.
+          - Sid: BucketsNamedPrefix
+            Effect: Allow
+            Action:
+              - s3:CreateBucket
+              - s3:DeleteBucket
+              - s3:ListBucket
+              - s3:PutBucketPolicy
+              - s3:GetBucketPolicy
+              - s3:DeleteBucketPolicy
+              - s3:PutEncryptionConfiguration
+              - s3:GetEncryptionConfiguration
+              - s3:PutBucketPublicAccessBlock
+              - s3:GetBucketPublicAccessBlock
+              - s3:PutBucketOwnershipControls
+              - s3:GetBucketOwnershipControls
+              - s3:PutLifecycleConfiguration
+              - s3:GetLifecycleConfiguration
+              - s3:PutBucketTagging
+              - s3:GetBucketTagging
+              - s3:TagResource
+              - s3:UntagResource
+              - s3:ListTagsForResource
+              - s3:GetAccelerateConfiguration
+              - s3:GetAnalyticsConfiguration
+              - s3:GetBucketAbac
+              - s3:GetBucketAcl
+              - s3:GetBucketCORS
+              - s3:GetBucketDefaultStorageClass
+              - s3:GetBucketLogging
+              - s3:GetBucketMetadataTableConfiguration
+              - s3:GetBucketNotification
+              - s3:GetBucketObjectLockConfiguration
+              - s3:GetBucketVersioning
+              - s3:GetBucketWebsite
+              - s3:GetIntelligentTieringConfiguration
+              - s3:GetInventoryConfiguration
+              - s3:GetMetricsConfiguration
+              - s3:GetReplicationConfiguration
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${Prefix}-${AWS::AccountId}-${AWS::Region}-*"
+          # Only with your own data or EBS key (DataKmsKeyArn, EbsKmsKeyArn): let EKS, RDS, ElastiCache, S3 and
+          # Secrets Manager use the key on the deployer's behalf. AWS managed keys need no IAM permission.
+          - Sid: KmsUseKeys
+            Effect: Allow
+            Action:
+              - kms:DescribeKey
+              - kms:CreateGrant
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:GenerateDataKey
+              - kms:GenerateDataKeyWithoutPlaintext
+            Resource: !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+          - Sid: SecretsJuicefsAndRdsManaged
+            Effect: Allow
+            Action:
+              - secretsmanager:CreateSecret
+              - secretsmanager:DeleteSecret
+              - secretsmanager:DescribeSecret
+              - secretsmanager:UpdateSecret
+              - secretsmanager:PutSecretValue
+              - secretsmanager:GetSecretValue
+              - secretsmanager:TagResource
+              - secretsmanager:UntagResource
+            Resource:
+              - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Prefix}/*"
+              - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:rds!*"
+          - Sid: SecretsPasswordGeneration
+            Effect: Allow
+            Action: secretsmanager:GetRandomPassword
+            Resource: "*"
+          - Sid: EngineAndVersionReads
+            Effect: Allow
+            Action:
+              - elasticache:DescribeCacheEngineVersions
+              - elasticache:DescribeEngineDefaultParameters
+              - rds:DescribeDBEngineVersions
+              - rds:DescribeEngineDefaultParameters
+              - rds:DescribeEvents
+              - rds:DescribeOrderableDBInstanceOptions
+            Resource: "*"
+
+  # ================================================================ service roles (UseServiceRoles=true)
+  # Their names start with cfn-, outside <Prefix>-*, so the IAM stack cannot change them.
+
+  # CloudFormation uses this role to create the IAM stack.
+  IamServiceRole:
+    Type: AWS::IAM::Role
+    Condition: ServiceRoles
+    Properties:
+      RoleName: !Sub "cfn-${Prefix}-iam"
+      Path: !Ref RolePath
+      Description: !Sub "CloudFormation service role for the ${Prefix}-iam stack"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudformation.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { aws:SourceAccount: !Ref AWS::AccountId } }
+      ManagedPolicyArns: [!Ref IamStackPolicy]
+
+  # CloudFormation uses this role to create the base and cluster stacks.
+  InfraServiceRole:
+    Type: AWS::IAM::Role
+    Condition: ServiceRoles
+    Properties:
+      RoleName: !Sub "cfn-${Prefix}-infra"
+      Path: !Ref RolePath
+      Description: !Sub "CloudFormation service role for the ${Prefix}-base and ${Prefix}-cluster stacks"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudformation.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { aws:SourceAccount: !Ref AWS::AccountId } }
+      ManagedPolicyArns: [!Ref InfraCorePolicy, !Ref InfraNetworkPolicy, !Ref InfraDataPolicy]
+
+  # The IAM stack deployer: start, monitor and delete the IAM stack, and pass its service role. Nothing else.
+  IamCallerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: ServiceRoles
+    Properties:
+      ManagedPolicyName: !Sub "${Prefix}-call-iam-stack"
+      Description: !Sub "Deploys the ${Prefix}-iam stack with the service role cfn-${Prefix}-iam"
+      Roles: !If [IamDeployerGiven, [!Ref IamDeployerRoleName], !Ref AWS::NoValue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DeployIamStack
+            Effect: Allow
+            Action:
+              - cloudformation:CreateChangeSet
+              - cloudformation:DescribeChangeSet
+              - cloudformation:ExecuteChangeSet
+              - cloudformation:DeleteChangeSet
+              - cloudformation:DescribeStacks
+              - cloudformation:DescribeStackEvents
+              - cloudformation:DescribeStackResources
+              - cloudformation:ListStackResources
+              - cloudformation:GetTemplate
+              - cloudformation:DeleteStack
+              - cloudformation:TagResource
+            Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${Prefix}-iam/*"
+          - Sid: TemplateChecks
+            Effect: Allow
+            Action: [cloudformation:ValidateTemplate, cloudformation:GetTemplateSummary]
+            Resource: "*"
+          - Sid: ReadRoleArns
+            Effect: Allow
+            Action: [ssm:GetParameter, ssm:GetParameters]
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/langsmith/${Prefix}/iam/*"
+          - Sid: PassOnlyThisStacksServiceRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt IamServiceRole.Arn
+            Condition: { StringEquals: { iam:PassedToService: cloudformation.amazonaws.com } }
+
+  # The infra deployer: start, monitor and delete the base and cluster stacks, and pass their service role.
+  InfraCallerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: ServiceRoles
+    Properties:
+      ManagedPolicyName: !Sub "${Prefix}-call-infra-stacks"
+      Description: !Sub "Deploys the ${Prefix}-base and ${Prefix}-cluster stacks with the service role cfn-${Prefix}-infra"
+      Roles: !If [InfraDeployerGiven, [!Ref InfraDeployerRoleName], !Ref AWS::NoValue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DeployInfraStacks
+            Effect: Allow
+            Action:
+              - cloudformation:CreateChangeSet
+              - cloudformation:DescribeChangeSet
+              - cloudformation:ExecuteChangeSet
+              - cloudformation:DeleteChangeSet
+              - cloudformation:DescribeStacks
+              - cloudformation:DescribeStackEvents
+              - cloudformation:DescribeStackResources
+              - cloudformation:ListStackResources
+              - cloudformation:GetTemplate
+              - cloudformation:DeleteStack
+              - cloudformation:TagResource
+            Resource:
+              - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${Prefix}-base/*"
+              - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${Prefix}-cluster/*"
+          - Sid: TemplateChecks
+            Effect: Allow
+            Action: [cloudformation:ValidateTemplate, cloudformation:GetTemplateSummary]
+            Resource: "*"
+          # CloudFormation resolves the SSM-typed role parameters with the caller's credentials.
+          - Sid: ReadRoleArns
+            Effect: Allow
+            Action: [ssm:GetParameter, ssm:GetParameters]
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/langsmith/${Prefix}/iam/*"
+          - Sid: PassOnlyThisStacksServiceRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt InfraServiceRole.Arn
+            Condition: { StringEquals: { iam:PassedToService: cloudformation.amazonaws.com } }
+
+Outputs:
+  # deploy.sh reads these from the environment: IAM_SERVICE_ROLE_ARN and INFRA_SERVICE_ROLE_ARN (DEPLOY.md steps 4 and 5).
+  IamServiceRoleArn: { Condition: ServiceRoles, Value: !GetAtt IamServiceRole.Arn }
+  InfraServiceRoleArn: { Condition: ServiceRoles, Value: !GetAtt InfraServiceRole.Arn }
+  IamDeployerPolicies:
+    Description: Attach to the principal that deploys the IAM stack (done for you if you gave IamDeployerRoleName).
+    Value: !If [ServiceRoles, !Ref IamCallerPolicy, !Ref IamStackPolicy]
+  InfraDeployerPolicies:
+    Description: Attach to the principal that deploys the base and cluster stacks (done for you if you gave InfraDeployerRoleName).
+    Value: !If [ServiceRoles, !Ref InfraCallerPolicy, !Join [",", [!Ref InfraCorePolicy, !Ref InfraNetworkPolicy, !Ref InfraDataPolicy]]]

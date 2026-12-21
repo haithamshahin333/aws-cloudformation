@@ -1,0 +1,820 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  LangSmith on AWS - cluster stack (<Prefix>-cluster). The private EKS cluster, its add-ons and node groups, the
+  Pod Identity associations, the sandbox nodes and JuiceFS store, and the internal ALB. Deploy it after the base
+  stack: it imports <Prefix>-InternalSecurityGroupId. The IAM roles come from the
+  IAM stack through SSM parameters.
+
+Metadata:
+  # W1030 is a false positive here: cfn-lint checks with a parameter's blank default, but the AlbSubnetIds and
+  # Existing*SecurityGroupId values are set wherever they are used (the Rules or the !If conditions make sure).
+  cfn-lint: { config: { ignore_checks: [W1030] } }
+
+Parameters:
+  # ---------------------------------------------------------------- identity and network (bring your own VPC)
+  Prefix:
+    Type: String
+    AllowedPattern: "^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){1,14}$"
+    ConstraintDescription: 2-15 lowercase letters, digits or single hyphens; starts with a letter.
+    Description: Names every resource (cluster = Prefix). Use the same Prefix for every stack.
+  VpcId: { Type: AWS::EC2::VPC::Id }
+  NodeSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets for nodes and pods, one per AZ in 2-3 AZs (size them for pod IPs).
+  DataSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets in 2-3 AZs for the JuiceFS cache. May equal NodeSubnetIds.
+  AlbSubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Private subnets in 2-3 AZs for the internal ALB. May equal NodeSubnetIds. Only for CreateLoadBalancer=true.
+  AllowedClientCidr:
+    Type: String
+    Default: ""
+    Description: CIDR allowed to reach LangSmith (ALB 443, and 80 which redirects). Use AllowedClientPrefixListId for several.
+  AllowedClientPrefixListId:
+    Type: String
+    Default: ""
+    Description: Managed prefix list allowed to reach LangSmith (ALB 443, and 80 which redirects).
+
+  # ---------------------------------------------------------------- security groups (optional)
+  # Blank = this stack creates the group and its inbound rules. Set = this stack attaches your group and adds no
+  # rules to it: your network team owns its rules (docs/REFERENCE.md, "Security groups").
+  ExistingInternalSecurityGroupId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(sg-([0-9a-f]{8}|[0-9a-f]{17}))?$"
+    Description: Your group for the EKS control plane, all nodes and their pods. Set the same value for the base and cluster stacks.
+  ExistingJfsRedisSecurityGroupId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(sg-([0-9a-f]{8}|[0-9a-f]{17}))?$"
+    Description: Your group for the JuiceFS Valkey cache. Only for EnableSandboxes=true.
+  ExistingAlbSecurityGroupId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(sg-([0-9a-f]{8}|[0-9a-f]{17}))?$"
+    Description: >-
+      Your group for the ALB. With CreateLoadBalancer=false, your own ALB's group (the internal group then allows it
+      in), or blank (no ALB rule: you open the path from your entry point to the nodes).
+
+  # ---------------------------------------------------------------- access, TLS, DNS
+  AdminRoleArn:
+    Type: String
+    Description: IAM role that becomes EKS cluster admin (the platform team's role).
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: ACM certificate for Hostname (add *.SandboxServiceDomain only if you set it). Only for CreateLoadBalancer=true.
+  Hostname: { Type: String, Default: "", Description: "LangSmith hostname, e.g. langsmith.corp.example.com. Used for the DNS record." }
+  PrivateHostedZoneId: { Type: String, Default: "", Description: "Route 53 private zone for Hostname. Blank = you manage DNS." }
+  SandboxServiceDomain:
+    Type: String
+    Default: ""
+    Description: Domain for sandbox service URLs (*.<domain>). Blank = off; sandboxes still work. Needs a *.<domain> certificate.
+  AlbAccessLogBucket: { Type: String, Default: "", Description: "Existing bucket for ALB access logs. Blank = off." }
+  DataKmsKeyArn: { Type: String, Default: "", Description: "Your KMS key for all data (same value as the base stack). Blank = AWS managed or owned keys." }
+  EbsKmsKeyArn: { Type: String, Default: "", Description: "KMS key for node disks. Blank = the account's default EBS key." }
+
+  # ---------------------------------------------------------------- versions and switches
+  KubernetesVersion: { Type: String, Default: "1.35" }
+  RedisEngineVersion: { Type: String, Default: "8.2", Description: "Valkey version (JuiceFS cache)." }
+  CreateLoadBalancer:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: false = no ALB from this stack; you supply the entry point (docs/REFERENCE.md, "Without the stack's ALB").
+  EnableEnvoyGateway:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: true = the ALB targets Envoy Gateway proxies (10080, installed with Helm); false = the LangSmith frontend (8080).
+  EnableSandboxes: { Type: String, Default: "true", AllowedValues: ["true", "false"] }
+  FipsMode:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: FIPS TLS policy on the ALB. (FIPS images are set in the Helm values.)
+
+  # ---------------------------------------------------------------- IAM roles from the IAM stack
+  # Each value is an SSM parameter name, /langsmith/<Prefix>/iam/<key>-role-arn. CloudFormation reads it
+  # on every create and update. scripts/deploy.sh fills these in; in the console, type the paths.
+  ClusterRoleArn: { Type: "AWS::SSM::Parameter::Value<String>" }
+  NodeRoleArn: { Type: "AWS::SSM::Parameter::Value<String>" }
+  SandboxNodeRoleArn: { Type: "AWS::SSM::Parameter::Value<String>" }
+  AppPodRoleArn: { Type: "AWS::SSM::Parameter::Value<String>" }
+  SmithdbPodRoleArn: { Type: "AWS::SSM::Parameter::Value<String>" }
+  SandboxHostPodRoleArn: { Type: "AWS::SSM::Parameter::Value<String>" }
+  AlbControllerRoleArn: { Type: "AWS::SSM::Parameter::Value<String>" }
+  EbsCsiRoleArn: { Type: "AWS::SSM::Parameter::Value<String>" }
+  ClusterAutoscalerRoleArn: { Type: "AWS::SSM::Parameter::Value<String>" }
+
+  # ---------------------------------------------------------------- sizing (defaults = dev; params/prod.json has prod values)
+  # Node groups start at MinSize; the Cluster Autoscaler (DEPLOY.md step 10) moves them between MinSize and MaxSize.
+  GeneralInstanceType: { Type: String, Default: m7i.xlarge }
+  GeneralMinSize: { Type: Number, Default: 4 }
+  GeneralMaxSize: { Type: Number, Default: 6 }
+  SmithdbInstanceType: { Type: String, Default: m7i.2xlarge }
+  SmithdbMinSize: { Type: Number, Default: 1 }
+  SmithdbMaxSize: { Type: Number, Default: 2 }
+  SandboxInstanceType:
+    Type: String
+    Default: m8i.2xlarge
+    AllowedPattern: "^(c7i|c7i-flex|c8i|c8i-flex|c8id|i7i|i7ie|m7i|m7i-flex|m8i|m8i-flex|m8id|r7i|r7iz|r8i|r8i-flex|r8id|x8i)\\.[0-9]*xlarge$"
+    ConstraintDescription: Must be a non-metal size of a family with nested virtualization (Intel 7th/8th gen, xlarge or larger).
+  SandboxMinSize: { Type: Number, Default: 1 }
+  SandboxMaxSize: { Type: Number, Default: 2 }
+  JfsRedisNodeType: { Type: String, Default: cache.t4g.small }
+  JfsRedisNodes: { Type: String, Default: "1", AllowedValues: ["1", "2", "3"], Description: "1 = no replica; 2+ = Multi-AZ failover." }
+  BackupRetentionDays: { Type: Number, Default: 1, Description: "JuiceFS cache snapshots." }
+  DeletionProtection: { Type: String, Default: "false", AllowedValues: ["true", "false"], Description: "The ALB." }
+  LogRetentionDays: { Type: Number, Default: 30, Description: "EKS control-plane log group." }
+
+Rules:
+  # Our ALB needs a certificate and subnets.
+  LoadBalancerInputsGiven:
+    RuleCondition: !Equals [!Ref CreateLoadBalancer, "true"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CertificateArn, ""]]
+        AssertDescription: CreateLoadBalancer=true needs CertificateArn.
+      - Assert: !Not [!EachMemberEquals [!Ref AlbSubnetIds, ""]]
+        AssertDescription: CreateLoadBalancer=true needs AlbSubnetIds.
+
+Conditions:
+  HasDataKmsKey: !Not [!Equals [!Ref DataKmsKeyArn, ""]]
+  HasEbsKmsKey: !Not [!Equals [!Ref EbsKmsKeyArn, ""]]
+  SandboxesEnabled: !Equals [!Ref EnableSandboxes, "true"]
+  JfsRedisMultiNode: !Not [!Equals [!Ref JfsRedisNodes, "1"]]
+  LoadBalancerOn: !Equals [!Ref CreateLoadBalancer, "true"]
+  EnvoyOn: !Equals [!Ref EnableEnvoyGateway, "true"]
+  FipsOn: !Equals [!Ref FipsMode, "true"]
+  # Each group is created (with its rules) only when you do not supply your own.
+  CreateInternalRules: !Equals [!Ref ExistingInternalSecurityGroupId, ""]
+  CreateJfsRedisGroup: !And [!Condition SandboxesEnabled, !Equals [!Ref ExistingJfsRedisSecurityGroupId, ""]]
+  CreateAlbGroup: !And [!Condition LoadBalancerOn, !Equals [!Ref ExistingAlbSecurityGroupId, ""]]
+  # ALB to nodes: only when the stack creates the internal group, and there is an ALB group (ours or yours).
+  InternalFromAlb: !And
+    - !Condition CreateInternalRules
+    - !Or [!Condition CreateAlbGroup, !Not [!Equals [!Ref ExistingAlbSecurityGroupId, ""]]]
+  # Client ranges are optional; each rule exists only when its range is given.
+  AlbFromClientCidr: !And [!Condition CreateAlbGroup, !Not [!Equals [!Ref AllowedClientCidr, ""]]]
+  AlbFromClientPrefixList: !And [!Condition CreateAlbGroup, !Not [!Equals [!Ref AllowedClientPrefixListId, ""]]]
+  HasAccessLogs: !Not [!Equals [!Ref AlbAccessLogBucket, ""]]
+  HasDns: !And
+    - !Condition LoadBalancerOn
+    - !Not [!Equals [!Ref Hostname, ""]]
+    - !Not [!Equals [!Ref PrivateHostedZoneId, ""]]
+  HasDnsAndSandboxDomain: !And [!Condition HasDns, !Not [!Equals [!Ref SandboxServiceDomain, ""]]]
+
+Resources:
+  # ================================================================ EKS cluster
+
+  # Created before the cluster so the log group gets a retention period (and your key, if given).
+  ClusterLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/eks/${Prefix}/cluster"
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasDataKmsKey, !Ref DataKmsKeyArn, !Ref AWS::NoValue]
+
+  # The cluster. API endpoint is private only; access is by EKS access entries (no aws-auth ConfigMap).
+  Cluster:
+    Type: AWS::EKS::Cluster
+    DependsOn: ClusterLogGroup
+    Properties:
+      Name: !Ref Prefix
+      Version: !Ref KubernetesVersion
+      RoleArn: !Ref ClusterRoleArn
+      ResourcesVpcConfig:
+        SubnetIds: !Ref NodeSubnetIds
+        SecurityGroupIds: [{ "Fn::ImportValue": !Sub "${Prefix}-InternalSecurityGroupId" }]
+        EndpointPrivateAccess: true
+        EndpointPublicAccess: false
+      AccessConfig:
+        AuthenticationMode: API
+        BootstrapClusterCreatorAdminPermissions: false
+      # Your key for Kubernetes Secrets. Blank: EKS default envelope encryption with an AWS owned key.
+      EncryptionConfig: !If
+        - HasDataKmsKey
+        - [{ Provider: { KeyArn: !Ref DataKmsKeyArn }, Resources: [secrets] }]
+        - !Ref AWS::NoValue
+      Logging:
+        ClusterLogging:
+          EnabledTypes:
+            - Type: api
+            - Type: audit
+            - Type: authenticator
+            - Type: controllerManager
+            - Type: scheduler
+      UpgradePolicy:
+        SupportType: STANDARD
+
+  # The platform team's role is the only cluster admin; it grants everyone else access.
+  AdminAccessEntry:
+    Type: AWS::EKS::AccessEntry
+    Properties:
+      ClusterName: !Ref Cluster
+      PrincipalArn: !Ref AdminRoleArn
+      Type: STANDARD
+      AccessPolicies:
+        - PolicyArn: !Sub "arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+          AccessScope: { Type: cluster }
+
+  # ---------------------------------------------------------------- add-ons (EKS picks the default version)
+
+  # Pod networking. Installed before nodes join. Needs v1.21+ for m8i sandbox nodes.
+  VpcCniAddon:
+    Type: AWS::EKS::Addon
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: vpc-cni
+      ResolveConflicts: OVERWRITE
+
+  # Service routing on each node.
+  KubeProxyAddon:
+    Type: AWS::EKS::Addon
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: kube-proxy
+      ResolveConflicts: OVERWRITE
+
+  # Hands pods their IAM credentials (Pod Identity). Must run before LangSmith pods start.
+  PodIdentityAgentAddon:
+    Type: AWS::EKS::Addon
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: eks-pod-identity-agent
+      ResolveConflicts: OVERWRITE
+
+  # Cluster DNS. Waits for nodes, because its pods must be scheduled to become active.
+  CoreDnsAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: GeneralNodeGroup
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: coredns
+      ResolveConflicts: OVERWRITE
+
+  # EBS volumes for persistent volume claims (e.g. SmithDB local cache), authorized by Pod Identity.
+  EbsCsiAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: GeneralNodeGroup
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: aws-ebs-csi-driver
+      ResolveConflicts: OVERWRITE
+      PodIdentityAssociations:
+        - RoleArn: !Ref EbsCsiRoleArn
+          ServiceAccount: ebs-csi-controller-sa
+
+  # Resource metrics for kubectl top and Horizontal Pod Autoscalers.
+  MetricsServerAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: GeneralNodeGroup
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: metrics-server
+      ResolveConflicts: OVERWRITE
+
+  # ---------------------------------------------------------------- node groups
+
+  # Node settings for the general group: IMDSv2 only (pods can't reach it), encrypted gp3 root disk.
+  GeneralLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${Prefix}-general"
+      LaunchTemplateData:
+        InstanceType: !Ref GeneralInstanceType  # here, not on the node group, so a change rolls the nodes
+        SecurityGroupIds: [{ "Fn::ImportValue": !Sub "${Prefix}-InternalSecurityGroupId" }]
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 100
+              Encrypted: true
+              KmsKeyId: !If [HasEbsKmsKey, !Ref EbsKmsKeyArn, !Ref AWS::NoValue]
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{ Key: Name, Value: !Sub "${Prefix}-general" }]
+
+  # LangSmith core workloads (frontend, backend, queues, platform-backend, ...). No taint.
+  GeneralNodeGroup:
+    Type: AWS::EKS::Nodegroup
+    DependsOn: [VpcCniAddon, KubeProxyAddon, PodIdentityAgentAddon]
+    Properties:
+      ClusterName: !Ref Cluster
+      NodegroupName: general
+      NodeRole: !Ref NodeRoleArn
+      Subnets: !Ref NodeSubnetIds
+      AmiType: AL2023_x86_64_STANDARD
+      LaunchTemplate:
+        Id: !Ref GeneralLaunchTemplate
+        Version: !GetAtt GeneralLaunchTemplate.LatestVersionNumber
+      ScalingConfig:
+        MinSize: !Ref GeneralMinSize
+        DesiredSize: !Ref GeneralMinSize  # cluster-autoscaler owns it after creation
+        MaxSize: !Ref GeneralMaxSize
+      UpdateConfig:
+        MaxUnavailablePercentage: 33
+
+  # Node settings for the smithdb group (same hardening as general).
+  SmithdbLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${Prefix}-smithdb"
+      LaunchTemplateData:
+        InstanceType: !Ref SmithdbInstanceType  # here, not on the node group, so a change rolls the nodes
+        SecurityGroupIds: [{ "Fn::ImportValue": !Sub "${Prefix}-InternalSecurityGroupId" }]
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 100
+              Encrypted: true
+              KmsKeyId: !If [HasEbsKmsKey, !Ref EbsKmsKeyArn, !Ref AWS::NoValue]
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{ Key: Name, Value: !Sub "${Prefix}-smithdb" }]
+
+  # Dedicated SmithDB nodes. helm/values.yaml selects this label and tolerates this taint.
+  SmithdbNodeGroup:
+    Type: AWS::EKS::Nodegroup
+    DependsOn: [VpcCniAddon, KubeProxyAddon, PodIdentityAgentAddon]
+    Properties:
+      ClusterName: !Ref Cluster
+      NodegroupName: smithdb
+      NodeRole: !Ref NodeRoleArn
+      Subnets: !Ref NodeSubnetIds
+      AmiType: AL2023_x86_64_STANDARD
+      LaunchTemplate:
+        Id: !Ref SmithdbLaunchTemplate
+        Version: !GetAtt SmithdbLaunchTemplate.LatestVersionNumber
+      ScalingConfig:
+        MinSize: !Ref SmithdbMinSize
+        DesiredSize: !Ref SmithdbMinSize  # cluster-autoscaler owns it after creation
+        MaxSize: !Ref SmithdbMaxSize
+      UpdateConfig:
+        MaxUnavailablePercentage: 33
+      Labels:
+        langsmith-nodepool/smithdb: "true"
+      Taints:
+        - Key: langsmith-nodepool/smithdb
+          Value: "true"
+          Effect: NO_SCHEDULE
+
+  # ---------------------------------------------------------------- Pod Identity: LangSmith (release and namespace "langsmith")
+
+  # Backend API: blobs, IAM auth to Postgres and Redis.
+  BackendPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: { ClusterName: !Ref Cluster, Namespace: langsmith, ServiceAccount: langsmith-backend, RoleArn: !Ref AppPodRoleArn }
+
+  # Queue workers.
+  QueuePodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: { ClusterName: !Ref Cluster, Namespace: langsmith, ServiceAccount: langsmith-queue, RoleArn: !Ref AppPodRoleArn }
+
+  # Platform backend (auth, ingestion, sandbox routing).
+  PlatformBackendPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: { ClusterName: !Ref Cluster, Namespace: langsmith, ServiceAccount: langsmith-platform-backend, RoleArn: !Ref AppPodRoleArn }
+
+  # Ingest queue workers.
+  IngestQueuePodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: { ClusterName: !Ref Cluster, Namespace: langsmith, ServiceAccount: langsmith-ingest-queue, RoleArn: !Ref AppPodRoleArn }
+
+  # Deployments host backend (exists only when Deployments are on; harmless otherwise).
+  HostBackendPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: { ClusterName: !Ref Cluster, Namespace: langsmith, ServiceAccount: langsmith-host-backend, RoleArn: !Ref AppPodRoleArn }
+
+  # Deployments listener (exists only when Deployments are on; harmless otherwise).
+  ListenerPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: { ClusterName: !Ref Cluster, Namespace: langsmith, ServiceAccount: langsmith-listener, RoleArn: !Ref AppPodRoleArn }
+
+  # Fleet tool server (on by default in the chart): IAM auth to Postgres and Redis.
+  FleetToolServerPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: { ClusterName: !Ref Cluster, Namespace: langsmith, ServiceAccount: langsmith-fleet-tool-server, RoleArn: !Ref AppPodRoleArn }
+
+  # ACE backend (code evaluators).
+  AceBackendPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: { ClusterName: !Ref Cluster, Namespace: langsmith, ServiceAccount: langsmith-ace-backend, RoleArn: !Ref AppPodRoleArn }
+
+  # Playground.
+  PlaygroundPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: { ClusterName: !Ref Cluster, Namespace: langsmith, ServiceAccount: langsmith-playground, RoleArn: !Ref AppPodRoleArn }
+
+  # SmithDB: its bucket and IAM auth to the metastore.
+  SmithdbPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: { ClusterName: !Ref Cluster, Namespace: langsmith, ServiceAccount: langsmith-smithdb, RoleArn: !Ref SmithdbPodRoleArn }
+
+  # ---------------------------------------------------------------- Pod Identity: cluster add-ons installed by Helm
+
+  # AWS Load Balancer Controller: registers the pods in the ALB target group.
+  AlbControllerPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: { ClusterName: !Ref Cluster, Namespace: kube-system, ServiceAccount: aws-load-balancer-controller, RoleArn: !Ref AlbControllerRoleArn }
+
+  # cluster-autoscaler: resizes the node groups.
+  ClusterAutoscalerPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties: { ClusterName: !Ref Cluster, Namespace: kube-system, ServiceAccount: cluster-autoscaler, RoleArn: !Ref ClusterAutoscalerRoleArn }
+
+  # ================================================================ sandboxes (EnableSandboxes=true)
+
+  # Nested virtualization lets sandbox-host run microVMs on a regular (non-metal) instance.
+  SandboxLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: SandboxesEnabled
+    Properties:
+      LaunchTemplateName: !Sub "${Prefix}-sandbox"
+      LaunchTemplateData:
+        InstanceType: !Ref SandboxInstanceType  # here, not on the node group, so a change rolls the nodes
+        CpuOptions:
+          NestedVirtualization: enabled
+        SecurityGroupIds: [{ "Fn::ImportValue": !Sub "${Prefix}-InternalSecurityGroupId" }]
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 200  # also holds the JuiceFS cache (/var/cache/juicefs)
+              Encrypted: true
+              KmsKeyId: !If [HasEbsKmsKey, !Ref EbsKmsKeyArn, !Ref AWS::NoValue]
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{ Key: Name, Value: !Sub "${Prefix}-sandbox" }]
+
+  # Sandbox hosts only. Label and taint are the chart's defaults, so sandbox-host lands here and nothing else does.
+  SandboxNodeGroup:
+    Type: AWS::EKS::Nodegroup
+    Condition: SandboxesEnabled
+    DependsOn: [VpcCniAddon, KubeProxyAddon, PodIdentityAgentAddon]
+    Properties:
+      ClusterName: !Ref Cluster
+      NodegroupName: sandbox
+      NodeRole: !Ref SandboxNodeRoleArn
+      Subnets: !Ref NodeSubnetIds
+      AmiType: AL2023_x86_64_STANDARD
+      LaunchTemplate:
+        Id: !Ref SandboxLaunchTemplate
+        Version: !GetAtt SandboxLaunchTemplate.LatestVersionNumber
+      ScalingConfig:
+        MinSize: !Ref SandboxMinSize
+        DesiredSize: !Ref SandboxMinSize  # cluster-autoscaler owns it after creation
+        MaxSize: !Ref SandboxMaxSize
+      UpdateConfig:
+        MaxUnavailablePercentage: 33
+      Labels:
+        sandbox.langsmith.com/host: "true"
+        sandbox.langsmith.com/node-pool: host
+      Taints:
+        - Key: sandbox.langsmith.com/host
+          Value: "true"
+          Effect: NO_SCHEDULE
+
+  # sandbox-host: the sandbox bucket (JuiceFS data).
+  SandboxHostPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Condition: SandboxesEnabled
+    Properties: { ClusterName: !Ref Cluster, Namespace: langsmith, ServiceAccount: langsmith-sandbox-host, RoleArn: !Ref SandboxHostPodRoleArn }
+
+  # JuiceFS metadata Valkey.
+  JfsRedisSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateJfsRedisGroup
+    Properties:
+      GroupDescription: !Sub "${Prefix} ElastiCache JuiceFS metadata"
+      VpcId: !Ref VpcId
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-jfs-redis" }]
+
+  # sandbox-host and the JuiceFS format Job to the JuiceFS metadata Valkey.
+  JfsRedisFromInternalRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: CreateJfsRedisGroup
+    Properties:
+      Description: sandbox-host and JuiceFS format Job to JuiceFS metadata Redis
+      GroupId: !Ref JfsRedisSecurityGroup
+      IpProtocol: tcp
+      FromPort: 6379
+      ToPort: 6379
+      SourceSecurityGroupId: { "Fn::ImportValue": !Sub "${Prefix}-InternalSecurityGroupId" }
+
+  # Password for the JuiceFS Valkey user (the chart supports only password auth here today).
+  # Letters and digits only, so it can sit inside the rediss:// metaurl without escaping.
+  JfsRedisSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: SandboxesEnabled
+    Properties:
+      Name: !Sub "${Prefix}/sandbox/jfs-redis"
+      Description: !Sub "${Prefix} JuiceFS Redis password for user ${Prefix}-jfs"
+      KmsKeyId: !If [HasDataKmsKey, !Ref DataKmsKeyArn, !Ref AWS::NoValue]
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username": "${Prefix}-jfs"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  # Where the JuiceFS cache lives.
+  JfsRedisSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Condition: SandboxesEnabled
+    Properties:
+      Description: !Sub "${Prefix} JuiceFS metadata cache"
+      SubnetIds: !Ref DataSubnetIds
+
+  # JuiceFS metadata must never be evicted. Family = valkey + major version, e.g. valkey8.
+  JfsRedisParameterGroup:
+    Type: AWS::ElastiCache::ParameterGroup
+    Condition: SandboxesEnabled
+    Properties:
+      Description: !Sub "${Prefix} JuiceFS metadata cache (noeviction)"
+      CacheParameterGroupFamily: !Join ["", [valkey, !Select [0, !Split [".", !Ref RedisEngineVersion]]]]
+      Properties:
+        maxmemory-policy: noeviction
+
+  # The user sandbox-host connects as (password from JfsRedisSecret).
+  JfsPasswordUser:
+    Type: AWS::ElastiCache::User
+    Condition: SandboxesEnabled
+    Properties:
+      UserId: !Sub "${Prefix}-jfs"
+      UserName: !Sub "${Prefix}-jfs"
+      Engine: valkey
+      AccessString: "on ~* &* +@all"
+      AuthenticationMode:
+        Type: password
+        Passwords:
+          - !Sub "{{resolve:secretsmanager:${JfsRedisSecret}:SecretString:password}}"
+
+  # Who may connect to the JuiceFS cache.
+  JfsUserGroup:
+    Type: AWS::ElastiCache::UserGroup
+    Condition: SandboxesEnabled
+    Properties:
+      UserGroupId: !Sub "${Prefix}-jfs"
+      Engine: valkey
+      UserIds: [!Ref JfsPasswordUser]
+
+  # JuiceFS metadata engine for sandbox filesystems: losing it loses the sandbox file systems, so it keeps snapshots.
+  JfsRedis:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Condition: SandboxesEnabled
+    DeletionPolicy: Delete
+    Properties:
+      ReplicationGroupId: !Sub "${Prefix}-jfs"
+      ReplicationGroupDescription: !Sub "${Prefix} JuiceFS metadata cache"
+      Engine: valkey
+      EngineVersion: !Ref RedisEngineVersion
+      CacheNodeType: !Ref JfsRedisNodeType
+      CacheParameterGroupName: !Ref JfsRedisParameterGroup
+      ClusterMode: disabled
+      NumCacheClusters: !Ref JfsRedisNodes
+      AutomaticFailoverEnabled: !If [JfsRedisMultiNode, true, false]
+      MultiAZEnabled: !If [JfsRedisMultiNode, true, false]
+      CacheSubnetGroupName: !Ref JfsRedisSubnetGroup
+      SecurityGroupIds: [!If [CreateJfsRedisGroup, !Ref JfsRedisSecurityGroup, !Ref ExistingJfsRedisSecurityGroupId]]
+      UserGroupIds: [!Ref JfsUserGroup]
+      TransitEncryptionEnabled: true
+      AtRestEncryptionEnabled: true
+      KmsKeyId: !If [HasDataKmsKey, !Ref DataKmsKeyArn, !Ref AWS::NoValue]
+      SnapshotRetentionLimit: !Ref BackupRetentionDays
+      AutoMinorVersionUpgrade: true
+      Port: 6379
+
+  # JuiceFS data for sandbox filesystems. Dedicated bucket, so teardown and the sandbox-host policy stay simple.
+  SandboxBucket:
+    Type: AWS::S3::Bucket
+    Condition: SandboxesEnabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${Prefix}-${AWS::AccountId}-${AWS::Region}-sandbox"
+      OwnershipControls: { Rules: [{ ObjectOwnership: BucketOwnerEnforced }] }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          # Your key (SSE-KMS), or S3 managed keys (SSE-S3) when DataKmsKeyArn is blank.
+          - ServerSideEncryptionByDefault: !If
+              - HasDataKmsKey
+              - { SSEAlgorithm: "aws:kms", KMSMasterKeyID: !Ref DataKmsKeyArn }
+              - { SSEAlgorithm: AES256 }
+            BucketKeyEnabled: !If [HasDataKmsKey, true, !Ref AWS::NoValue]
+      LifecycleConfiguration:
+        Rules:
+          - { Id: abort-incomplete-uploads, Status: Enabled, AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 } }
+
+  # Refuse requests that do not use TLS.
+  SandboxBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: SandboxesEnabled
+    Properties:
+      Bucket: !Ref SandboxBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt SandboxBucket.Arn, !Sub "${SandboxBucket.Arn}/*"]
+            Condition: { Bool: { aws:SecureTransport: "false" } }
+
+  # ================================================================ load balancer (CreateLoadBalancer=true)
+
+  # Internal ALB: users reach LangSmith here.
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateAlbGroup
+    Properties:
+      GroupDescription: !Sub "${Prefix} LangSmith internal ALB"
+      VpcId: !Ref VpcId
+      Tags: [{ Key: Name, Value: !Sub "${Prefix}-alb" }]
+
+  # Users (one CIDR) to LangSmith over HTTPS.
+  AlbFromClientCidrRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: AlbFromClientCidr
+    Properties:
+      Description: Users to LangSmith (HTTPS)
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      CidrIp: !Ref AllowedClientCidr
+
+  # Users (prefix list) to LangSmith over HTTPS.
+  AlbFromClientPrefixListRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: AlbFromClientPrefixList
+    Properties:
+      Description: Users to LangSmith (HTTPS)
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourcePrefixListId: !Ref AllowedClientPrefixListId
+
+  # Users (one CIDR) on HTTP, which the ALB redirects to HTTPS.
+  AlbHttpFromClientCidrRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: AlbFromClientCidr
+    Properties:
+      Description: Users to LangSmith (HTTP, redirected to HTTPS)
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      CidrIp: !Ref AllowedClientCidr
+
+  # Users (prefix list) on HTTP, which the ALB redirects to HTTPS.
+  AlbHttpFromClientPrefixListRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: AlbFromClientPrefixList
+    Properties:
+      Description: Users to LangSmith (HTTP, redirected to HTTPS)
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      SourcePrefixListId: !Ref AllowedClientPrefixListId
+
+  # ALB to its targets (IP targets): the Envoy Gateway proxies (10080), or the LangSmith frontend (8080) with Envoy off.
+  # The source is ExistingAlbSecurityGroupId when you supply it. Not created when you supply the internal group, or
+  # when there is no ALB group at all (CreateLoadBalancer=false and ExistingAlbSecurityGroupId blank).
+  InternalFromAlbRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: InternalFromAlb
+    Properties:
+      Description: !If [EnvoyOn, ALB to Envoy Gateway proxies, ALB to LangSmith frontend]
+      GroupId: { "Fn::ImportValue": !Sub "${Prefix}-InternalSecurityGroupId" }
+      IpProtocol: tcp
+      FromPort: !If [EnvoyOn, 10080, 8080]
+      ToPort: !If [EnvoyOn, 10080, 8080]
+      SourceSecurityGroupId: !If [CreateAlbGroup, !Ref AlbSecurityGroup, !Ref ExistingAlbSecurityGroupId]
+
+  # The one entry point to LangSmith, private to the VPC. Long idle timeout for streaming responses.
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: LoadBalancerOn
+    Properties:
+      Name: !Sub "${Prefix}-alb"
+      Type: application
+      Scheme: internal
+      Subnets: !Ref AlbSubnetIds
+      SecurityGroups: [!If [CreateAlbGroup, !Ref AlbSecurityGroup, !Ref ExistingAlbSecurityGroupId]]
+      LoadBalancerAttributes:
+        - { Key: idle_timeout.timeout_seconds, Value: "3600" }
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: "true" }
+        - { Key: deletion_protection.enabled, Value: !Ref DeletionProtection }
+        - !If [HasAccessLogs, { Key: access_logs.s3.enabled, Value: "true" }, !Ref AWS::NoValue]
+        - !If [HasAccessLogs, { Key: access_logs.s3.bucket, Value: !Ref AlbAccessLogBucket }, !Ref AWS::NoValue]
+        - !If [HasAccessLogs, { Key: access_logs.s3.prefix, Value: !Sub "${Prefix}-alb" }, !Ref AWS::NoValue]
+
+  # Envoy on: the Envoy Gateway proxies (10080; Envoy answers 404 for unrouted paths, so 200-404 is healthy).
+  # Envoy off: the LangSmith frontend pods, which also proxy the API.
+  # Filled by a TargetGroupBinding on the Helm side. The name differs per mode so a toggle can replace it.
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: LoadBalancerOn
+    Properties:
+      Name: !If [EnvoyOn, !Sub "${Prefix}-envoy", !Sub "${Prefix}-frontend"]
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: !If [EnvoyOn, 10080, 8080]
+      HealthCheckPath: !If [EnvoyOn, /, /health]
+      Matcher: { HttpCode: !If [EnvoyOn, 200-404, "200"] }
+
+  # HTTPS. Post-quantum TLS 1.3/1.2 policy; FIPS mode picks its FIPS variant.
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: LoadBalancerOn
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 443
+      Protocol: HTTPS
+      Certificates: [{ CertificateArn: !Ref CertificateArn }]
+      SslPolicy: !If [FipsOn, ELBSecurityPolicy-TLS13-1-2-FIPS-PQ-2025-09, ELBSecurityPolicy-TLS13-1-2-PQ-2025-09]
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # HTTP only redirects to HTTPS.
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: LoadBalancerOn
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig: { Protocol: HTTPS, Port: "443", StatusCode: HTTP_301 }
+
+  # Hostname -> ALB in your private hosted zone (only when you give PrivateHostedZoneId).
+  HostnameRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDns
+    Properties:
+      HostedZoneId: !Ref PrivateHostedZoneId
+      Name: !Ref Hostname
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt Alb.DNSName
+        HostedZoneId: !GetAtt Alb.CanonicalHostedZoneID
+
+  # *.<SandboxServiceDomain> -> ALB (the domain must be inside the same zone).
+  SandboxServiceRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDnsAndSandboxDomain
+    Properties:
+      HostedZoneId: !Ref PrivateHostedZoneId
+      Name: !Sub "*.${SandboxServiceDomain}"
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt Alb.DNSName
+        HostedZoneId: !GetAtt Alb.CanonicalHostedZoneID
+
+Outputs:
+  # For the Helm install (DEPLOY.md steps 7 to 11). The base stack has the database, cache and bucket outputs.
+  ClusterName: { Value: !Ref Cluster }
+  ClusterArn: { Value: !GetAtt Cluster.Arn }
+  ClusterEndpoint: { Value: !GetAtt Cluster.Endpoint }
+  SandboxBucketName: { Condition: SandboxesEnabled, Value: !Ref SandboxBucket }
+  JuicefsBucketUrl:
+    Condition: SandboxesEnabled
+    Description: Value for the chart's JuiceFS bucket setting (this exact URL form is required).
+    Value: !Sub "https://${SandboxBucket}.s3.${AWS::Region}.amazonaws.com"
+  JfsRedisEndpoint: { Condition: SandboxesEnabled, Value: !GetAtt JfsRedis.PrimaryEndPoint.Address }
+  JfsRedisSecretArn: { Condition: SandboxesEnabled, Value: !Ref JfsRedisSecret }
+  JuicefsMetaUrlTemplate:
+    Condition: SandboxesEnabled
+    Description: JuiceFS metaurl; replace <password> with the "password" field of JfsRedisSecretArn.
+    Value: !Sub "rediss://${Prefix}-jfs:<password>@${JfsRedis.PrimaryEndPoint.Address}:6379/0"
+  AlbDnsName: { Condition: LoadBalancerOn, Value: !GetAtt Alb.DNSName }
+  TargetGroupArn:
+    Condition: LoadBalancerOn
+    Description: For the TargetGroupBinding (Envoy proxy service, or the frontend service with Envoy off).
+    Value: !Ref TargetGroup

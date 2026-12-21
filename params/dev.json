@@ -1,0 +1,14 @@
+[
+  { "ParameterKey": "Prefix", "ParameterValue": "lsdev" },
+
+  { "ParameterKey": "VpcId", "ParameterValue": "vpc-0123456789abcdef0" },
+  { "ParameterKey": "NodeSubnetIds", "ParameterValue": "subnet-0aaaaaaaaaaaaaaa1,subnet-0bbbbbbbbbbbbbbb2" },
+  { "ParameterKey": "DataSubnetIds", "ParameterValue": "subnet-0aaaaaaaaaaaaaaa1,subnet-0bbbbbbbbbbbbbbb2" },
+  { "ParameterKey": "AlbSubnetIds", "ParameterValue": "subnet-0aaaaaaaaaaaaaaa1,subnet-0bbbbbbbbbbbbbbb2" },
+  { "ParameterKey": "AllowedClientCidr", "ParameterValue": "10.0.0.0/8" },
+  { "ParameterKey": "AdminCidr", "ParameterValue": "10.20.0.0/24" },
+
+  { "ParameterKey": "AdminRoleArn", "ParameterValue": "arn:aws:iam::111122223333:role/PlatformAdmin" },
+  { "ParameterKey": "CertificateArn", "ParameterValue": "arn:aws:acm:us-east-1:111122223333:certificate/00000000-0000-0000-0000-000000000000" },
+  { "ParameterKey": "Hostname", "ParameterValue": "langsmith-dev.corp.example.com" }
+]

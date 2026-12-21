@@ -1,0 +1,15 @@
+# Maintainer tests (dev/README.md). They stay on the maintainer's computer.
+dev/
+
+# Local tools and downloads
+.venv/
+__pycache__/
+.DS_Store
+
+# The Helm values that DEPLOY.md step 9 writes for one deployment
+build/
+
+# Your own parameter files hold account, VPC and subnet IDs. Keep only the examples.
+params/*.json
+!params/dev.json
+!params/prod.json

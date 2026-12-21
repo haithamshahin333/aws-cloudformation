@@ -1,0 +1,612 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  LangSmith on AWS - IAM stack (<Prefix>-iam). Every IAM role the LangSmith infrastructure uses.
+  The IAM or security team deploys it before the base and cluster stacks. Each role ARN is written to SSM at
+  /langsmith/<Prefix>/iam/<key>-role-arn, where the cluster stack reads it.
+  Pod roles are for EKS Pod Identity: each trusts only this account's cluster named <Prefix>.
+
+Parameters:
+  Prefix:
+    Type: String
+    Description: Short name for this installation. Also the EKS cluster name and the start of every resource name.
+    AllowedPattern: "^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){1,14}$"
+    ConstraintDescription: 2-15 characters, lowercase letters, digits and single hyphens, starting with a letter.
+  RolePath:
+    Type: String
+    Default: /
+    Description: IAM path for every role (e.g. /langsmith/). Must start and end with "/".
+    AllowedPattern: "^/([A-Za-z0-9_+=,.@-]+/)*$"
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ""
+    Description: Optional permissions boundary attached to every role.
+  DataKmsKeyArn:
+    Type: String
+    Default: ""
+    Description: >-
+      ARN of your KMS key for data encryption, if the security team brings one. The pod roles get use of it
+      through S3. Blank = AWS managed keys (the buckets use SSE-S3), so the roles get no KMS permission.
+  EbsKmsKeyArn:
+    Type: String
+    Default: ""
+    Description: Optional customer-managed KMS key ARN for EBS volumes (gives the EBS CSI driver use of it).
+  EnableSsmOnNodes:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Let nodes register with SSM Session Manager.
+
+Conditions:
+  HasBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, ""]]
+  HasDataKmsKey: !Not [!Equals [!Ref DataKmsKeyArn, ""]]
+  HasEbsKmsKey: !Not [!Equals [!Ref EbsKmsKeyArn, ""]]
+  SsmOnNodes: !Equals [!Ref EnableSsmOnNodes, "true"]
+
+Resources:
+  # ---------------------------------------------------------------- cluster and nodes
+
+  # EKS control plane.
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-cluster"
+      Path: !Ref RolePath
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: eks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKSClusterPolicy"
+
+  # General and SmithDB worker nodes. The VPC CNI policy sits here (the AWS default) so
+  # pod networking never depends on Pod Identity being up.
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-node"
+      Path: !Ref RolePath
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodePolicy"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKS_CNI_Policy"
+        - !If [SsmOnNodes, !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore", !Ref AWS::NoValue]
+
+  # Sandbox nodes. Same permissions as NodeRole, kept separate because these nodes run a
+  # privileged, host-network pod and may need to be audited or restricted on their own.
+  SandboxNodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-sandbox-node"
+      Path: !Ref RolePath
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodePolicy"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKS_CNI_Policy"
+        - !If [SsmOnNodes, !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore", !Ref AWS::NoValue]
+
+  # ---------------------------------------------------------------- LangSmith pods (Pod Identity)
+
+  # LangSmith backend family (backend, queue, platform-backend, ingest-queue, host-backend,
+  # listener, ace-backend, playground): trace payloads in the blob bucket, and IAM auth to
+  # the core Postgres (DB user "langsmith") and core Redis (user <Prefix>-app).
+  AppPodRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-app-pod"
+      Path: !Ref RolePath
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+              ArnEquals: { aws:SourceArn: !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/${Prefix}" }
+      Policies:
+        - PolicyName: langsmith-app
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: BlobBucket
+                Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation, s3:ListBucketMultipartUploads]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${Prefix}-${AWS::AccountId}-${AWS::Region}-blob"
+              - Sid: BlobObjects
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${Prefix}-${AWS::AccountId}-${AWS::Region}-blob/*"
+              - Sid: CorePostgresIamAuth
+                Effect: Allow
+                Action: [rds-db:connect]
+                Resource: !Sub "arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:*/langsmith"
+              - Sid: CoreRedisIamAuth
+                Effect: Allow
+                Action: [elasticache:Connect]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:elasticache:${AWS::Region}:${AWS::AccountId}:replicationgroup:${Prefix}-core"
+                  - !Sub "arn:${AWS::Partition}:elasticache:${AWS::Region}:${AWS::AccountId}:user:${Prefix}-app"
+              - !If
+                - HasDataKmsKey
+                - Sid: DataKeyForS3
+                  Effect: Allow
+                  Action: [kms:Decrypt, kms:GenerateDataKey]
+                  Resource: !Ref DataKmsKeyArn
+                  Condition:
+                    StringEquals: { kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com" }
+                # No key given: the buckets use SSE-S3, which needs no KMS permission.
+                - !Ref AWS::NoValue
+
+  # SmithDB (all components share the langsmith-smithdb service account): its own bucket,
+  # and IAM auth to the metastore Postgres (DB user "smithdb").
+  SmithdbPodRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-smithdb-pod"
+      Path: !Ref RolePath
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+              ArnEquals: { aws:SourceArn: !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/${Prefix}" }
+      Policies:
+        - PolicyName: smithdb
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SmithdbBucket
+                Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation, s3:ListBucketMultipartUploads]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${Prefix}-${AWS::AccountId}-${AWS::Region}-smithdb"
+              - Sid: SmithdbObjects
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${Prefix}-${AWS::AccountId}-${AWS::Region}-smithdb/*"
+              - Sid: MetastoreIamAuth
+                Effect: Allow
+                Action: [rds-db:connect]
+                Resource: !Sub "arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:*/smithdb"
+              - !If
+                - HasDataKmsKey
+                - Sid: DataKeyForS3
+                  Effect: Allow
+                  Action: [kms:Decrypt, kms:GenerateDataKey]
+                  Resource: !Ref DataKmsKeyArn
+                  Condition:
+                    StringEquals: { kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com" }
+                # No key given: the buckets use SSE-S3, which needs no KMS permission.
+                - !Ref AWS::NoValue
+
+  # sandbox-host (and its JuiceFS format Job): sandbox file data in its own bucket.
+  # (JuiceFS Redis uses a password user today; the chart has no IAM auth for it yet.)
+  SandboxHostPodRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-sandbox-host-pod"
+      Path: !Ref RolePath
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+              ArnEquals: { aws:SourceArn: !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/${Prefix}" }
+      Policies:
+        - PolicyName: sandbox-host
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SandboxBucket
+                Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation, s3:ListBucketMultipartUploads]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${Prefix}-${AWS::AccountId}-${AWS::Region}-sandbox"
+              - Sid: SandboxObjects
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${Prefix}-${AWS::AccountId}-${AWS::Region}-sandbox/*"
+              - !If
+                - HasDataKmsKey
+                - Sid: DataKeyForS3
+                  Effect: Allow
+                  Action: [kms:Decrypt, kms:GenerateDataKey]
+                  Resource: !Ref DataKmsKeyArn
+                  Condition:
+                    StringEquals: { kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com" }
+                # No key given: the buckets use SSE-S3, which needs no KMS permission.
+                - !Ref AWS::NoValue
+
+  # ---------------------------------------------------------------- cluster add-ons (Pod Identity)
+
+  # AWS Load Balancer Controller (kube-system/aws-load-balancer-controller): registers pod IPs
+  # in the ALB target group the cluster stack creates (TargetGroupBinding). Policy is the
+  # upstream iam_policy.json from kubernetes-sigs/aws-load-balancer-controller v3.7.1,
+  # unchanged except arn:aws -> arn:${AWS::Partition}.
+  AlbControllerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-alb-controller"
+      Path: !Ref RolePath
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+              ArnEquals: { aws:SourceArn: !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/${Prefix}" }
+      Policies:
+        - PolicyName: aws-load-balancer-controller
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: "Allow"
+                Action:
+                  - "iam:CreateServiceLinkedRole"
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    "iam:AWSServiceName": "elasticloadbalancing.amazonaws.com"
+              - Effect: "Allow"
+                Action:
+                  - "ec2:DescribeAccountAttributes"
+                  - "ec2:DescribeAddresses"
+                  - "ec2:DescribeAvailabilityZones"
+                  - "ec2:DescribeInternetGateways"
+                  - "ec2:DescribeVpcs"
+                  - "ec2:DescribeVpcPeeringConnections"
+                  - "ec2:DescribeSubnets"
+                  - "ec2:DescribeSecurityGroups"
+                  - "ec2:DescribeInstances"
+                  - "ec2:DescribeNetworkInterfaces"
+                  - "ec2:DescribeTags"
+                  - "ec2:GetCoipPoolUsage"
+                  - "ec2:DescribeCoipPools"
+                  - "ec2:GetSecurityGroupsForVpc"
+                  - "ec2:ValidateSecurityGroupQuotasForInterface"
+                  - "ec2:DescribeIpamPools"
+                  - "ec2:DescribeRouteTables"
+                  - "elasticloadbalancing:DescribeLoadBalancers"
+                  - "elasticloadbalancing:DescribeLoadBalancerAttributes"
+                  - "elasticloadbalancing:DescribeListeners"
+                  - "elasticloadbalancing:DescribeListenerCertificates"
+                  - "elasticloadbalancing:DescribeSSLPolicies"
+                  - "elasticloadbalancing:DescribeRules"
+                  - "elasticloadbalancing:DescribeTargetGroups"
+                  - "elasticloadbalancing:DescribeTargetGroupAttributes"
+                  - "elasticloadbalancing:DescribeTargetHealth"
+                  - "elasticloadbalancing:DescribeTags"
+                  - "elasticloadbalancing:DescribeTrustStores"
+                  - "elasticloadbalancing:DescribeListenerAttributes"
+                  - "elasticloadbalancing:DescribeCapacityReservation"
+                Resource: "*"
+              - Effect: "Allow"
+                Action:
+                  - "cognito-idp:DescribeUserPoolClient"
+                  - "acm:ListCertificates"
+                  - "acm:DescribeCertificate"
+                  - "iam:ListServerCertificates"
+                  - "iam:GetServerCertificate"
+                  - "waf-regional:GetWebACL"
+                  - "waf-regional:GetWebACLForResource"
+                  - "waf-regional:AssociateWebACL"
+                  - "waf-regional:DisassociateWebACL"
+                  - "wafv2:GetWebACL"
+                  - "wafv2:GetWebACLForResource"
+                  - "wafv2:AssociateWebACL"
+                  - "wafv2:DisassociateWebACL"
+                  - "shield:GetSubscriptionState"
+                  - "shield:DescribeProtection"
+                  - "shield:CreateProtection"
+                  - "shield:DeleteProtection"
+                Resource: "*"
+              - Effect: "Allow"
+                Action:
+                  - "ec2:AuthorizeSecurityGroupIngress"
+                  - "ec2:RevokeSecurityGroupIngress"
+                Resource: "*"
+              - Effect: "Allow"
+                Action:
+                  - "ec2:CreateSecurityGroup"
+                Resource: "*"
+              - Effect: "Allow"
+                Action:
+                  - "ec2:CreateTags"
+                Resource: !Sub "arn:${AWS::Partition}:ec2:*:*:security-group/*"
+                Condition:
+                  StringEquals:
+                    "ec2:CreateAction": "CreateSecurityGroup"
+                  "Null":
+                    "aws:RequestTag/elbv2.k8s.aws/cluster": "false"
+              - Effect: "Allow"
+                Action:
+                  - "ec2:CreateTags"
+                  - "ec2:DeleteTags"
+                Resource: !Sub "arn:${AWS::Partition}:ec2:*:*:security-group/*"
+                Condition:
+                  "Null":
+                    "aws:RequestTag/elbv2.k8s.aws/cluster": "true"
+                    "aws:ResourceTag/elbv2.k8s.aws/cluster": "false"
+              - Effect: "Allow"
+                Action:
+                  - "ec2:AuthorizeSecurityGroupIngress"
+                  - "ec2:RevokeSecurityGroupIngress"
+                  - "ec2:DeleteSecurityGroup"
+                Resource: "*"
+                Condition:
+                  "Null":
+                    "aws:ResourceTag/elbv2.k8s.aws/cluster": "false"
+              - Effect: "Allow"
+                Action:
+                  - "elasticloadbalancing:CreateLoadBalancer"
+                  - "elasticloadbalancing:CreateTargetGroup"
+                Resource: "*"
+                Condition:
+                  "Null":
+                    "aws:RequestTag/elbv2.k8s.aws/cluster": "false"
+              - Effect: "Allow"
+                Action:
+                  - "elasticloadbalancing:CreateListener"
+                  - "elasticloadbalancing:DeleteListener"
+                  - "elasticloadbalancing:CreateRule"
+                  - "elasticloadbalancing:DeleteRule"
+                Resource: "*"
+              - Effect: "Allow"
+                Action:
+                  - "elasticloadbalancing:AddTags"
+                  - "elasticloadbalancing:RemoveTags"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:elasticloadbalancing:*:*:targetgroup/*/*"
+                  - !Sub "arn:${AWS::Partition}:elasticloadbalancing:*:*:loadbalancer/net/*/*"
+                  - !Sub "arn:${AWS::Partition}:elasticloadbalancing:*:*:loadbalancer/app/*/*"
+                Condition:
+                  "Null":
+                    "aws:RequestTag/elbv2.k8s.aws/cluster": "true"
+                    "aws:ResourceTag/elbv2.k8s.aws/cluster": "false"
+              - Effect: "Allow"
+                Action:
+                  - "elasticloadbalancing:AddTags"
+                  - "elasticloadbalancing:RemoveTags"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:elasticloadbalancing:*:*:listener/net/*/*/*"
+                  - !Sub "arn:${AWS::Partition}:elasticloadbalancing:*:*:listener/app/*/*/*"
+                  - !Sub "arn:${AWS::Partition}:elasticloadbalancing:*:*:listener-rule/net/*/*/*"
+                  - !Sub "arn:${AWS::Partition}:elasticloadbalancing:*:*:listener-rule/app/*/*/*"
+              - Effect: "Allow"
+                Action:
+                  - "elasticloadbalancing:ModifyLoadBalancerAttributes"
+                  - "elasticloadbalancing:SetIpAddressType"
+                  - "elasticloadbalancing:SetSecurityGroups"
+                  - "elasticloadbalancing:SetSubnets"
+                  - "elasticloadbalancing:DeleteLoadBalancer"
+                  - "elasticloadbalancing:ModifyTargetGroup"
+                  - "elasticloadbalancing:ModifyTargetGroupAttributes"
+                  - "elasticloadbalancing:DeleteTargetGroup"
+                  - "elasticloadbalancing:ModifyListenerAttributes"
+                  - "elasticloadbalancing:ModifyCapacityReservation"
+                  - "elasticloadbalancing:ModifyIpPools"
+                Resource: "*"
+                Condition:
+                  "Null":
+                    "aws:ResourceTag/elbv2.k8s.aws/cluster": "false"
+              - Effect: "Allow"
+                Action:
+                  - "elasticloadbalancing:AddTags"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:elasticloadbalancing:*:*:targetgroup/*/*"
+                  - !Sub "arn:${AWS::Partition}:elasticloadbalancing:*:*:loadbalancer/net/*/*"
+                  - !Sub "arn:${AWS::Partition}:elasticloadbalancing:*:*:loadbalancer/app/*/*"
+                Condition:
+                  StringEquals:
+                    "elasticloadbalancing:CreateAction":
+                      - "CreateTargetGroup"
+                      - "CreateLoadBalancer"
+                  "Null":
+                    "aws:RequestTag/elbv2.k8s.aws/cluster": "false"
+              - Effect: "Allow"
+                Action:
+                  - "elasticloadbalancing:RegisterTargets"
+                  - "elasticloadbalancing:DeregisterTargets"
+                Resource: !Sub "arn:${AWS::Partition}:elasticloadbalancing:*:*:targetgroup/*/*"
+              - Effect: "Allow"
+                Action:
+                  - "elasticloadbalancing:SetWebAcl"
+                  - "elasticloadbalancing:ModifyListener"
+                  - "elasticloadbalancing:AddListenerCertificates"
+                  - "elasticloadbalancing:RemoveListenerCertificates"
+                  - "elasticloadbalancing:ModifyRule"
+                  - "elasticloadbalancing:SetRulePriorities"
+                Resource: "*"
+
+  # EBS CSI driver (kube-system/ebs-csi-controller-sa): SmithDB cache volumes.
+  EbsCsiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-ebs-csi"
+      Path: !Ref RolePath
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+              ArnEquals: { aws:SourceArn: !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/${Prefix}" }
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy"
+      Policies: !If
+        - HasEbsKmsKey
+        - - PolicyName: ebs-kms-key
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                # Encrypted volumes with a customer-managed key need grants on that key.
+                - Effect: Allow
+                  Action: [kms:CreateGrant, kms:ListGrants, kms:RevokeGrant]
+                  Resource: !Ref EbsKmsKeyArn
+                  Condition:
+                    Bool: { kms:GrantIsForAWSResource: "true" }
+                - Effect: Allow
+                  Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:DescribeKey]
+                  Resource: !Ref EbsKmsKeyArn
+        - !Ref AWS::NoValue
+
+  # cluster-autoscaler (kube-system/cluster-autoscaler): grows and shrinks this cluster's
+  # managed node groups. Writes are limited to Auto Scaling groups tagged for this cluster.
+  ClusterAutoscalerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Prefix}-cluster-autoscaler"
+      Path: !Ref RolePath
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+              ArnEquals: { aws:SourceArn: !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/${Prefix}" }
+      Policies:
+        - PolicyName: cluster-autoscaler
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ScaleOwnNodeGroups
+                Effect: Allow
+                Action: [autoscaling:SetDesiredCapacity, autoscaling:TerminateInstanceInAutoScalingGroup]
+                Resource: "*"
+                Condition:
+                  # Managed node groups tag their Auto Scaling groups with eks:cluster-name.
+                  StringEquals: { aws:ResourceTag/eks:cluster-name: !Ref Prefix }
+              - Sid: Describe
+                Effect: Allow
+                Action:
+                  - autoscaling:DescribeAutoScalingGroups
+                  - autoscaling:DescribeAutoScalingInstances
+                  - autoscaling:DescribeLaunchConfigurations
+                  - autoscaling:DescribeScalingActivities
+                  - autoscaling:DescribeTags
+                  - ec2:DescribeImages
+                  - ec2:DescribeInstanceTypes
+                  - ec2:DescribeLaunchTemplateVersions
+                  - ec2:GetInstanceTypesFromInstanceRequirements
+                  - eks:DescribeNodegroup
+                Resource: "*"
+
+  # ---------------------------------------------------------------- handoff to the cluster stack
+  # One SSM parameter per role, always all 9. The cluster stack reads these paths; if roles are made
+  # some other way, write their ARNs to the same paths and the cluster stack works unchanged.
+
+  # Handoff: EKS cluster role.
+  ClusterRoleArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/langsmith/${Prefix}/iam/cluster-role-arn"
+      Type: String
+      Value: !GetAtt ClusterRole.Arn
+
+  # Handoff: general/SmithDB node role.
+  NodeRoleArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/langsmith/${Prefix}/iam/node-role-arn"
+      Type: String
+      Value: !GetAtt NodeRole.Arn
+
+  # Handoff: sandbox node role.
+  SandboxNodeRoleArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/langsmith/${Prefix}/iam/sandbox-node-role-arn"
+      Type: String
+      Value: !GetAtt SandboxNodeRole.Arn
+
+  # Handoff: LangSmith app pod role.
+  AppPodRoleArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/langsmith/${Prefix}/iam/app-pod-role-arn"
+      Type: String
+      Value: !GetAtt AppPodRole.Arn
+
+  # Handoff: SmithDB pod role.
+  SmithdbPodRoleArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/langsmith/${Prefix}/iam/smithdb-pod-role-arn"
+      Type: String
+      Value: !GetAtt SmithdbPodRole.Arn
+
+  # Handoff: sandbox-host pod role.
+  SandboxHostPodRoleArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/langsmith/${Prefix}/iam/sandbox-host-pod-role-arn"
+      Type: String
+      Value: !GetAtt SandboxHostPodRole.Arn
+
+  # Handoff: ALB controller role.
+  AlbControllerRoleArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/langsmith/${Prefix}/iam/alb-controller-role-arn"
+      Type: String
+      Value: !GetAtt AlbControllerRole.Arn
+
+  # Handoff: EBS CSI role.
+  EbsCsiRoleArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/langsmith/${Prefix}/iam/ebs-csi-role-arn"
+      Type: String
+      Value: !GetAtt EbsCsiRole.Arn
+
+  # Handoff: cluster-autoscaler role.
+  ClusterAutoscalerRoleArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/langsmith/${Prefix}/iam/cluster-autoscaler-role-arn"
+      Type: String
+      Value: !GetAtt ClusterAutoscalerRole.Arn
+
+Outputs:
+  ClusterRoleArn: { Value: !GetAtt ClusterRole.Arn }
+  NodeRoleArn: { Value: !GetAtt NodeRole.Arn }
+  SandboxNodeRoleArn: { Value: !GetAtt SandboxNodeRole.Arn }
+  AppPodRoleArn: { Value: !GetAtt AppPodRole.Arn }
+  SmithdbPodRoleArn: { Value: !GetAtt SmithdbPodRole.Arn }
+  SandboxHostPodRoleArn: { Value: !GetAtt SandboxHostPodRole.Arn }
+  AlbControllerRoleArn: { Value: !GetAtt AlbControllerRole.Arn }
+  EbsCsiRoleArn: { Value: !GetAtt EbsCsiRole.Arn }
+  ClusterAutoscalerRoleArn: { Value: !GetAtt ClusterAutoscalerRole.Arn }
