@@ -1,0 +1,22 @@
+docs/REFERENCE.md
+  s_dc5170a7c7beb3::t_7e8ed472da19af 56,753-797
+  s_dc5170a7c7beb3::t_11ab4082c8bca9 798
+docs/DEPLOY.md
+  s_dc5170a7c7beb3::t_7e8ed472da19af 279,830,1062
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "45fd4de3a1694c173005646d8df48421e4ce1d25",
+  "prompts": {},
+  "sessions": {
+    "s_dc5170a7c7beb3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6decd368-f3d5-484f-b324-8ebf1ce738ad",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "haithamshahin333 <42976403+haithamshahin333@users.noreply.github.com>"
+    }
+  }
+}
