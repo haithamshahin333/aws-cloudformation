@@ -53,7 +53,7 @@ The defaults are small sizes for a dev or test deployment. `params/prod.json` se
 |---|---|---|---|
 | `CreateLoadBalancer` | cluster | `true` | `true`: the stack creates the internal ALB. `false`: the stack creates no ALB, and you supply the entry point. See [Without the stack's ALB](#without-the-stacks-alb). |
 | `EnableEnvoyGateway` | cluster | `true` | `true`: the ALB sends traffic to Envoy Gateway. `false`: the ALB sends traffic to the LangSmith frontend. See [Ingress](#ingress-alb-and-envoy-gateway). |
-| `EnableSandboxes` | cluster | `true` | Creates the sandbox node group, the JuiceFS cache, the sandbox bucket and their security group. The IAM stack always creates the sandbox roles. |
+| `EnableSandboxes` | cluster | `true` | Creates the sandbox node group, the JuiceFS cache, the sandbox bucket and their security group. The IAM stack always creates the sandbox roles. See [Turn sandboxes on or off](#turn-sandboxes-on-or-off). |
 | `CreateVpcEndpoints` | base | `false` | Creates the S3 gateway endpoint and the interface endpoints. See [AWS service endpoints](#aws-service-endpoints). |
 | `FipsMode` | cluster | `true` | Uses the FIPS TLS policy on the ALB. It changes nothing else: the chart's default images are the standard images, not FIPS builds. |
 
@@ -749,6 +749,52 @@ In both cases, set `EnableEnvoyGateway` to match the target. The entry point mus
   cert-manager and an AWS Private CA issuer. A tool that reads AWS, such as External Secrets Operator, needs its own
   Pod Identity role, which you add to `templates/iam.yaml`. The ALB target group must then use HTTPS, so you must
   use your own ALB (see [Without the stack's ALB](#without-the-stacks-alb)).
+
+### Turn sandboxes on or off
+
+Sandboxes are on by default. Two settings control them, and they must match:
+
+| Where | On (default) | Off |
+|---|---|---|
+| Parameter file, cluster stack | `EnableSandboxes=true` | `EnableSandboxes=false` |
+| `build/values.yaml` (DEPLOY.md step 9) | `sandboxes.enabled: true` | `sandboxes.enabled: false` |
+
+With `EnableSandboxes=false`, the cluster stack does not create the sandbox node group, the JuiceFS cache, its
+security group or the sandbox bucket. The IAM stack still creates the sandbox roles. Nothing uses them.
+
+**Before the first deployment, with sandboxes off,** skip these items in DEPLOY.md:
+
+- Row E of the network table (the JuiceFS cache).
+- Step 8 item 6 (the Secret `juicefs-config`).
+- Step 12 item 5 (the test sandbox).
+
+**Turn sandboxes off after the installation.** Every existing sandbox stops. Do the steps in this sequence, so that
+the sandbox pods stop before the stack deletes their nodes and cache:
+
+1. Set `sandboxes.enabled: false` in `build/values.yaml`, and run the `helm upgrade` command of DEPLOY.md step 11.
+2. Set `EnableSandboxes=false` in the parameter file, and deploy the cluster stack:
+   `scripts/deploy.sh cluster params/<Prefix>.json`.
+3. Delete the Secret that nothing uses now: `kubectl -n langsmith delete secret juicefs-config`.
+
+The sandbox bucket stays, with its data (`DeletionPolicy: Retain`). If you do not need the data, empty the bucket
+and delete it.
+
+**Turn sandboxes on after the installation:**
+
+1. If the sandbox bucket of an earlier deployment exists (`<Prefix>-<AccountId>-<Region>-sandbox`), empty it and
+   delete it. The name is fixed, so the stack fails with `already exists` while the bucket exists.
+2. Set `EnableSandboxes=true` in the parameter file, and deploy the cluster stack:
+   `scripts/deploy.sh cluster params/<Prefix>.json`.
+3. On the admin machine, create the Secret `juicefs-config`. Make a private folder, do DEPLOY.md step 8 item 6,
+   then delete the folder:
+
+   ```bash
+   umask 077; d=$(mktemp -d)
+   # The commands of DEPLOY.md step 8 item 6
+   rm -rf "$d"
+   ```
+
+4. Set `sandboxes.enabled: true` in `build/values.yaml`, and run the `helm upgrade` command of DEPLOY.md step 11.
 
 ### Sandbox service URLs
 

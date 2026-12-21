@@ -276,7 +276,7 @@ Copy this table and fill it in. You use the values in steps 2 to 9.
 | VPC endpoints: stack or network team | | stack |
 | Security groups: stack, or the IDs from your network team | | stack |
 | Route table IDs (if the stack creates the endpoints) | | `rtb-0123...` |
-| Sandboxes on or off | | on |
+| Sandboxes on or off ([how](REFERENCE.md#turn-sandboxes-on-or-off)) | | on |
 | Your own KMS keys (optional) | | blank (AWS managed keys) |
 | Role path and permissions boundary (optional) | | `/` and blank |
 | Deploy option | | service roles |
@@ -827,7 +827,7 @@ Then edit `build/values.yaml` if your cluster stack is different from the defaul
 | Parameter of the cluster stack | Change in `build/values.yaml` |
 |---|---|
 | `EnableEnvoyGateway=false` | `gateway.enabled: false` |
-| `EnableSandboxes=false` | `sandboxes.enabled: false` |
+| `EnableSandboxes=false` | `sandboxes.enabled: false`. See [REFERENCE.md, Turn sandboxes on or off](REFERENCE.md#turn-sandboxes-on-or-off). |
 | Your registry needs credentials | Delete the `#` at the start of the `imagePullSecrets` lines and give your pull Secret |
 
 **Check:**
@@ -1059,7 +1059,7 @@ any computer on the corporate network.
    `client.runs.query()`. The older `client.list_runs()` gets HTTP 501. See the
    [SmithDB SDK migration guide](https://docs.langchain.com/langsmith/smithdb-sdk-migration-query-runs).
 
-5. Create a sandbox (**Sandboxes** > **New sandbox**, default image) and run `echo hello` in it.
+5. Sandboxes on only: create a sandbox (**Sandboxes** > **New sandbox**, default image) and run `echo hello` in it.
 
 **Result:** users open `https://<Hostname>` from the corporate network, and LangSmith opens.
 
