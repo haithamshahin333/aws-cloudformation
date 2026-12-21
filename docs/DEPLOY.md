@@ -538,7 +538,7 @@ Helm side: `helm/values.yaml`, the LangSmith values for this infrastructure.
   | `secretsmanager:GetSecretValue` on `PostgresMasterSecretArn`, `MetastoreMasterSecretArn` and `JfsRedisSecretArn`. With your own data key, also `kms:Decrypt` on it. | Step 8 |
   | `elasticloadbalancing:DescribeTargetHealth` | Step 11 |
 
-**Chart versions.** These versions are tested together. The image tags are the chart defaults. The commands
+**Chart versions.** Use these versions together. The image tags are the chart defaults. The commands
 change only the registry.
 
 | Chart | Repository | Version |

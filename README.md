@@ -154,16 +154,3 @@ helm/values.yaml        LangSmith Helm values for this infrastructure, with plac
   caches, and longer backup and log retention.
 - Each interface VPC endpoint costs money in each Availability Zone. If your network team already supplies the
   endpoints, keep `CreateVpcEndpoints=false`.
-
-## Test status
-
-- **Tested live, in an earlier layout:** the same AWS resources and the full LangSmith installation, in a private
-  VPC with no internet access except the path to `beacon.langchain.com`. Both deployer options were tested. That
-  layout used one infra stack with nested templates, and one security group rule for each port.
-- **Not tested live yet:** the current layout (the deployer stack, and separate base and cluster stacks), the
-  current security groups (one **internal** group for the control plane and all nodes), and security groups that
-  your network team supplies. `scripts/validate.sh` passes.
-- **Not tested live yet:** encryption with AWS managed keys (blank `DataKmsKeyArn`, the current default). The
-  earlier live tests used a KMS key that the stack created, and that option no longer exists.
-- **Not tested:** a customer KMS key whose key policy names each principal.
-- **Not tested:** a deployment without the stack's ALB (`CreateLoadBalancer=false`).

@@ -105,7 +105,7 @@ other values before it creates anything.
 
 **SmithDB size.** Keep `SmithdbMinSize` at 1. A second node stays empty, because there is only one SmithDB pod. The
 chart's other layout, `topology: cluster`, runs each SmithDB part as its own Deployment. It needs a `nodeSelector`
-and tolerations on each part. These templates and `helm/values.yaml` do not set it up, and it is not tested.
+and tolerations on each part. These templates and `helm/values.yaml` do not set it up.
 
 ## Outputs
 
@@ -662,8 +662,7 @@ Its key policy needs two statements:
 }
 ```
 
-If your key policy cannot include statement 1, name these principals in it instead. This variant is not tested
-live:
+If your key policy cannot include statement 1, name these principals in it instead:
 
 | Principal | Actions | Why |
 |---|---|---|
