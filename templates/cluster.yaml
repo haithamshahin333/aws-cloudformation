@@ -77,7 +77,7 @@ Parameters:
   EbsKmsKeyArn: { Type: String, Default: "", Description: "KMS key for node disks. Blank = the account's default EBS key." }
 
   # ---------------------------------------------------------------- versions and switches
-  KubernetesVersion: { Type: String, Default: "1.35" }
+  KubernetesVersion: { Type: String, Default: "1.36" }
   RedisEngineVersion: { Type: String, Default: "8.2", Description: "Valkey version (JuiceFS cache)." }
   CreateLoadBalancer:
     Type: String
@@ -321,13 +321,32 @@ Resources:
       UpdateConfig:
         MaxUnavailablePercentage: 33
 
-  # Node settings for the smithdb group (same hardening as general).
+  # Node settings for the smithdb group (same hardening as general). On an instance type with local NVMe
+  # (for example c6id), nodeadm joins the disks as RAID0 for pod storage: the SmithDB cache of
+  # helm/values-prod.yaml. On a type without local NVMe (for example m7i), this setting does nothing.
   SmithdbLaunchTemplate:
     Type: AWS::EC2::LaunchTemplate
     Properties:
       LaunchTemplateName: !Sub "${Prefix}-smithdb"
       LaunchTemplateData:
         InstanceType: !Ref SmithdbInstanceType  # here, not on the node group, so a change rolls the nodes
+        UserData:
+          Fn::Base64: |
+            MIME-Version: 1.0
+            Content-Type: multipart/mixed; boundary="BOUNDARY"
+
+            --BOUNDARY
+            Content-Type: application/node.eks.aws
+
+            ---
+            apiVersion: node.eks.aws/v1alpha1
+            kind: NodeConfig
+            spec:
+              instance:
+                localStorage:
+                  strategy: RAID0
+
+            --BOUNDARY--
         SecurityGroupIds: [{ "Fn::ImportValue": !Sub "${Prefix}-InternalSecurityGroupId" }]
         MetadataOptions:
           HttpTokens: required

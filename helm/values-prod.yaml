@@ -1,0 +1,76 @@
+# Production overlay for LangSmith chart 0.18.20. Use it with params/prod.json.
+# Apply it after the base values (DEPLOY.md step 11):
+#   helm upgrade --install langsmith ... -f build/values.yaml -f helm/values-prod.yaml
+# It has no placeholders. Values in this file replace the same keys in build/values.yaml.
+
+# ---------------------------------------------------------------- SmithDB
+# Dev (helm/values.yaml): topology "unified", one SmithDB pod for ingestion, query and compaction, with an
+# EBS gp3 cache disk.
+# Production: topology "cluster", each part runs as its own Deployment and scales on its own. Tier "small".
+# - query, ingestion and compaction worker keep a cache. They run on the SmithDB nodes and put the cache on
+#   the nodes' local NVMe (an emptyDir; the launch template joins the NVMe disks as RAID0). Their resources
+#   are the small tier, plus ephemeral-storage for the cache, as in LangChain's docs for local SSD.
+# - compaction and cluster manager keep no cache. They run on the general nodes.
+# The SmithDB nodes must have local NVMe: SmithdbInstanceType c6id.4xlarge in params/prod.json.
+# For the medium or large tier, change the resources and cache sizes below, and SmithdbInstanceType.
+smithdb:
+  topology: cluster
+  resourceTier: small
+  query:
+    deployment:
+      nodeSelector: { langsmith-nodepool/smithdb: "true" }
+      tolerations:
+        - { key: langsmith-nodepool/smithdb, operator: Equal, value: "true", effect: NoSchedule }
+      resources:
+        requests: { cpu: "4", memory: 8Gi, ephemeral-storage: 200Gi }
+        limits: { cpu: "4", memory: 8Gi, ephemeral-storage: 200Gi }
+      volumes:
+        - name: cache
+          emptyDir: { sizeLimit: 200Gi }
+    autoscaling:
+      hpa: { enabled: true, minReplicas: 1, maxReplicas: 2 }
+  ingestion:
+    deployment:
+      nodeSelector: { langsmith-nodepool/smithdb: "true" }
+      tolerations:
+        - { key: langsmith-nodepool/smithdb, operator: Equal, value: "true", effect: NoSchedule }
+      resources:
+        requests: { cpu: "4", memory: 8Gi, ephemeral-storage: 100Gi }
+        limits: { cpu: "4", memory: 8Gi, ephemeral-storage: 100Gi }
+      volumes:
+        - name: cache
+          emptyDir: { sizeLimit: 100Gi }
+    autoscaling:
+      hpa: { enabled: true, minReplicas: 1, maxReplicas: 2 }
+  compactionWorker:
+    deployment:
+      nodeSelector: { langsmith-nodepool/smithdb: "true" }
+      tolerations:
+        - { key: langsmith-nodepool/smithdb, operator: Equal, value: "true", effect: NoSchedule }
+      resources:
+        requests: { cpu: "8", memory: 16Gi, ephemeral-storage: 100Gi }
+        limits: { cpu: "8", memory: 16Gi, ephemeral-storage: 100Gi }
+      volumes:
+        - name: cache
+          emptyDir: { sizeLimit: 100Gi }
+    autoscaling:
+      hpa: { enabled: true, minReplicas: 1, maxReplicas: 2 }
+
+# ---------------------------------------------------------------- LangSmith services
+# The chart runs backend 2, platformBackend 3 and ingestQueue 3 replicas. Add a second frontend.
+# A PodDisruptionBudget (minAvailable 1) keeps one replica running while a node drains.
+# Do not enable one on a component with 1 replica: the node cannot drain.
+frontend:
+  deployment:
+    replicas: 2
+  pdb:
+    enabled: true
+backend:
+  pdb:
+    enabled: true
+platformBackend:
+  pdb:
+    enabled: true
+ingestQueue:
+  pdb:
+    enabled: true

@@ -75,7 +75,7 @@ The stacks add no rules to a group that you supply. See [Supply your own groups]
 | `PrivateHostedZoneId` | cluster | blank | Blank: you create the DNS record. Set: the stack creates it. See [DNS](#dns). |
 | `SandboxServiceDomain` | cluster | blank | See [Sandbox service URLs](#sandbox-service-urls). |
 | `AlbAccessLogBucket` | cluster | blank | An existing bucket for ALB access logs. Blank: no access logs. |
-| `KubernetesVersion` | cluster | `1.35` | Change it only if your organization requires another version. |
+| `KubernetesVersion` | cluster | `1.36` | Change it only if your organization requires another version. On an existing cluster, EKS upgrades one minor version at a time. Also change the Cluster Autoscaler version (DEPLOY.md, steps 7 to 12). |
 | `PostgresEngineVersion` | base | `18` | SmithDB needs PostgreSQL 18 or later. |
 | `RedisEngineVersion` | base, cluster | `8.2` | Valkey version of both caches |
 | `ClusterRoleArn` and 8 more `*RoleArn` | cluster | none | The SSM paths of the role ARNs. `deploy.sh` sets them. Do not put them in the parameter file. |
@@ -85,13 +85,13 @@ The stacks add no rules to a group that you supply. See [Supply your own groups]
 | Parameter | Stack | Default (dev) | `prod.json` |
 |---|---|---|---|
 | `GeneralInstanceType` / `GeneralMinSize` / `GeneralMaxSize` | cluster | m7i.xlarge / 4 / 6 | m7i.2xlarge / 3 / 10 |
-| `SmithdbInstanceType` / `SmithdbMinSize` / `SmithdbMaxSize` | cluster | m7i.2xlarge / 1 / 2 | m7i.2xlarge / 1 / 2 |
+| `SmithdbInstanceType` / `SmithdbMinSize` / `SmithdbMaxSize` | cluster | m7i.2xlarge / 1 / 2 | c6id.4xlarge / 2 / 3 |
 | `SandboxInstanceType` / `SandboxMinSize` / `SandboxMaxSize` | cluster | m8i.2xlarge / 1 / 2 | m8i.4xlarge / 2 / 6 |
-| `PostgresInstanceClass` / `PostgresStorageGiB` / `PostgresMaxStorageGiB` | base | db.t4g.large / 50 / 200 | db.m7g.xlarge / 100 / 1000 |
+| `PostgresInstanceClass` / `PostgresStorageGiB` / `PostgresMaxStorageGiB` | base | db.t4g.large / 50 / 200 | db.m7g.large / 100 / 1000 |
 | `MetastoreInstanceClass` / `MetastoreStorageGiB` / `MetastoreMaxStorageGiB` | base | db.t4g.medium / 50 / 100 | db.r7g.large / 100 / 500 |
 | `PostgresMultiAz` | base | false | true |
-| `RedisNodeType` / `RedisNodes` | base | cache.t4g.medium / 1 | cache.m7g.large / 2 (Multi-AZ failover) |
-| `JfsRedisNodeType` / `JfsRedisNodes` | cluster | cache.t4g.small / 1 | cache.m7g.large / 2 (Multi-AZ failover) |
+| `RedisNodeType` / `RedisNodes` | base | cache.t4g.medium / 1 | cache.r7g.large / 2 (Multi-AZ failover) |
+| `JfsRedisNodeType` / `JfsRedisNodes` | cluster | cache.t4g.small / 1 | cache.t4g.medium / 2 (Multi-AZ failover) |
 | `BackupRetentionDays` (RDS backups and cache snapshots) | base, cluster | 1 | 14 |
 | `DeletionProtection` (RDS and the ALB) | base, cluster | false | true |
 | `LogRetentionDays` (EKS and RDS log groups) | base, cluster | 30 | 365 |
@@ -103,9 +103,44 @@ changes the count between `MinSize` and `MaxSize`. CloudFormation does not reset
 example `m8i`, `c8i`, `r8i` or `m7i`. The size must be `xlarge` or larger, and not `.metal`. CloudFormation refuses
 other values before it creates anything.
 
-**SmithDB size.** Keep `SmithdbMinSize` at 1. A second node stays empty, because there is only one SmithDB pod. The
-chart's other layout, `topology: cluster`, runs each SmithDB part as its own Deployment. It needs a `nodeSelector`
-and tolerations on each part. These templates and `helm/values.yaml` do not set it up.
+**Dev and production sizes.** The defaults are for a test or a light load: one Availability Zone, one copy of each
+database and cache, and no high availability. `params/prod.json` adds Multi-AZ databases and caches, and more nodes.
+Use each parameter file with its Helm values:
+
+| Parameter file | Helm values | SmithDB layout |
+|---|---|---|
+| `params/dev.json` (the defaults) | `helm/values.yaml` | `topology: unified`. One SmithDB pod runs ingestion, query and compaction. Keep `SmithdbMinSize` at 1: a second node stays empty. |
+| `params/prod.json` | `helm/values.yaml`, then `helm/values-prod.yaml` | `topology: cluster`. Each SmithDB part runs as its own Deployment, and scales on its own. The SmithDB cache is on the local NVMe disks of the SmithDB nodes. |
+
+**Production SmithDB.** `helm/values-prod.yaml` uses the `small` tier, and follows LangChain's layout for local
+SSD:
+
+- Query, ingestion and compaction worker run on the SmithDB nodes. Their cache is on the node's local NVMe disks,
+  which the SmithDB launch template joins as RAID0. Together they request 16 CPU, 32 GiB and 400 GiB of cache, and
+  up to 32 CPU, 64 GiB and 800 GiB at the autoscaling limits in the file. Two `c6id.4xlarge` nodes (16 vCPU,
+  32 GiB, 950 GB NVMe) hold the first, and three hold the second.
+- Compaction and the cluster manager keep no cache. They run on the general nodes and request 2.25 CPU and 4.25 GiB.
+
+With `helm/values-prod.yaml`, `SmithdbInstanceType` must have local NVMe of 800 GB or more, for example `c6id`,
+`m6id`, `c8id` or `m8id` at `4xlarge`. A type without local NVMe puts the cache on the 100 GiB root disk, and the
+pods do not fit. For the `medium` or `large` tier, change the resources and cache sizes in the file, and raise
+`SmithdbInstanceType` and the metastore size. See
+[Configure SmithDB for scale](https://docs.langchain.com/langsmith/self-host-smithdb-scale).
+
+**Minimum sizes from LangSmith.** These are the sizes that LangSmith recommends for a start:
+
+| Data store | LangSmith recommends | Dev default | `prod.json` |
+|---|---|---|---|
+| Core PostgreSQL | 2 vCPU, 8 GB | db.t4g.large (2 vCPU, 8 GiB) | db.m7g.large (2 vCPU, 8 GiB) |
+| Metastore PostgreSQL (SmithDB `small`) | 2 vCPU, 16 GiB | db.t4g.medium (2 vCPU, 4 GiB) | db.r7g.large (2 vCPU, 16 GiB) |
+| Core cache | 2 vCPU, 8 GB | cache.t4g.medium (3 GiB) | cache.r7g.large (13 GiB) |
+
+The dev metastore and cache are smaller than the recommendation. They are sufficient for a test, but not for real
+load. For more trace volume, LangSmith recommends a core cache of 13 GB (medium load) or 26 GB (many writes, for
+example `cache.r7g.xlarge`). A bigger cache than that needs cluster mode, which these templates do not set up. See
+[Configure LangSmith for scale](https://docs.langchain.com/langsmith/self-host-scale).
+
+These sizes are a starting point. Monitor CPU, memory and storage, and change the sizes for your load.
 
 ## Outputs
 
@@ -696,6 +731,32 @@ The IAM stack uses `EbsKmsKeyArn` to let the EBS CSI driver role encrypt persist
 
 ## Customize
 
+### Production Helm values
+
+`helm/values-prod.yaml` holds the Helm values for production. Use it with `params/prod.json` (DEPLOY.md step 11).
+It sets:
+
+- **SmithDB in cluster mode**, with its cache on the local NVMe of the SmithDB nodes, and autoscaling limits
+  that fit `SmithdbMaxSize`. See [Sizing](#sizing).
+- **2 frontend replicas.** The chart already runs 2 or more replicas of `backend`, `platformBackend` and
+  `ingestQueue`.
+- **PodDisruptionBudgets** (`minAvailable: 1`) on these four components. When the Cluster Autoscaler or a node
+  upgrade deletes a node, one replica of each component continues to run. Do not enable one on a component with 1
+  replica. The node cannot drain.
+
+To scale a component with its CPU load, add `autoscaling.hpa`. The `metrics-server` add-on supplies the metrics.
+Each LangSmith replica requests 1 CPU and 2 GiB of memory. Make sure that `GeneralMaxSize` gives space for the
+maximum replicas.
+
+```yaml
+backend:
+  autoscaling:
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 10
+```
+
 ### Ingress: ALB and Envoy Gateway
 
 The default matches LangChain's Terraform module: an internal ALB that sends traffic to Envoy Gateway.
@@ -841,6 +902,6 @@ The EKS add-ons have no version parameter. EKS installs its default version for 
 version, add `AddonVersion` to that `AWS::EKS::Addon` in `templates/cluster.yaml`. To list the versions:
 
 ```bash
-aws eks describe-addon-versions --kubernetes-version 1.35 --addon-name vpc-cni \
+aws eks describe-addon-versions --kubernetes-version 1.36 --addon-name vpc-cni \
   --query 'addons[0].addonVersions[].addonVersion'
 ```
