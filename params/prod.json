@@ -16,7 +16,7 @@
   { "ParameterKey": "GeneralInstanceType", "ParameterValue": "m7i.2xlarge" },
   { "ParameterKey": "GeneralMinSize", "ParameterValue": "3" },
   { "ParameterKey": "GeneralMaxSize", "ParameterValue": "10" },
-  { "ParameterKey": "SmithdbInstanceType", "ParameterValue": "m7i.4xlarge" },
+  { "ParameterKey": "SmithdbInstanceType", "ParameterValue": "c6id.4xlarge" },
   { "ParameterKey": "SmithdbMinSize", "ParameterValue": "2" },
   { "ParameterKey": "SmithdbMaxSize", "ParameterValue": "3" },
   { "ParameterKey": "SandboxInstanceType", "ParameterValue": "m8i.4xlarge" },

@@ -85,7 +85,7 @@ The stacks add no rules to a group that you supply. See [Supply your own groups]
 | Parameter | Stack | Default (dev) | `prod.json` |
 |---|---|---|---|
 | `GeneralInstanceType` / `GeneralMinSize` / `GeneralMaxSize` | cluster | m7i.xlarge / 4 / 6 | m7i.2xlarge / 3 / 10 |
-| `SmithdbInstanceType` / `SmithdbMinSize` / `SmithdbMaxSize` | cluster | m7i.2xlarge / 1 / 2 | m7i.4xlarge / 2 / 3 |
+| `SmithdbInstanceType` / `SmithdbMinSize` / `SmithdbMaxSize` | cluster | m7i.2xlarge / 1 / 2 | c6id.4xlarge / 2 / 3 |
 | `SandboxInstanceType` / `SandboxMinSize` / `SandboxMaxSize` | cluster | m8i.2xlarge / 1 / 2 | m8i.4xlarge / 2 / 6 |
 | `PostgresInstanceClass` / `PostgresStorageGiB` / `PostgresMaxStorageGiB` | base | db.t4g.large / 50 / 200 | db.m7g.large / 100 / 1000 |
 | `MetastoreInstanceClass` / `MetastoreStorageGiB` / `MetastoreMaxStorageGiB` | base | db.t4g.medium / 50 / 100 | db.r7g.large / 100 / 500 |
@@ -110,12 +110,21 @@ Use each parameter file with its Helm values:
 | Parameter file | Helm values | SmithDB layout |
 |---|---|---|
 | `params/dev.json` (the defaults) | `helm/values.yaml` | `topology: unified`. One SmithDB pod runs ingestion, query and compaction. Keep `SmithdbMinSize` at 1: a second node stays empty. |
-| `params/prod.json` | `helm/values.yaml`, then `helm/values-prod.yaml` | `topology: cluster`. Each SmithDB part runs as its own Deployment on the SmithDB nodes, and scales on its own. |
+| `params/prod.json` | `helm/values.yaml`, then `helm/values-prod.yaml` | `topology: cluster`. Each SmithDB part runs as its own Deployment, and scales on its own. The SmithDB cache is on the local NVMe disks of the SmithDB nodes. |
 
-**Production SmithDB.** `helm/values-prod.yaml` uses the `small` tier. The SmithDB pods request 18 CPU and 36 GiB,
-and up to 34 CPU and 68 GiB at the autoscaling limits in the file. Two `m7i.4xlarge` nodes hold the first, and three
-hold the second. Each query, ingestion and compaction worker pod also gets its own cache disk (100–200 GiB, 7000
-IOPS). For the `medium` or `large` tier, raise `SmithdbInstanceType` and the metastore size. See
+**Production SmithDB.** `helm/values-prod.yaml` uses the `small` tier, and follows LangChain's layout for local
+SSD:
+
+- Query, ingestion and compaction worker run on the SmithDB nodes. Their cache is on the node's local NVMe disks,
+  which the SmithDB launch template joins as RAID0. Together they request 16 CPU, 32 GiB and 400 GiB of cache, and
+  up to 32 CPU, 64 GiB and 800 GiB at the autoscaling limits in the file. Two `c6id.4xlarge` nodes (16 vCPU,
+  32 GiB, 950 GB NVMe) hold the first, and three hold the second.
+- Compaction and the cluster manager keep no cache. They run on the general nodes and request 2.25 CPU and 4.25 GiB.
+
+With `helm/values-prod.yaml`, `SmithdbInstanceType` must have local NVMe of 800 GB or more, for example `c6id`,
+`m6id`, `c8id` or `m8id` at `4xlarge`. A type without local NVMe puts the cache on the 100 GiB root disk, and the
+pods do not fit. For the `medium` or `large` tier, change the resources and cache sizes in the file, and raise
+`SmithdbInstanceType` and the metastore size. See
 [Configure SmithDB for scale](https://docs.langchain.com/langsmith/self-host-smithdb-scale).
 
 **Minimum sizes from LangSmith.** These are the sizes that LangSmith recommends for a start:
@@ -727,8 +736,8 @@ The IAM stack uses `EbsKmsKeyArn` to let the EBS CSI driver role encrypt persist
 `helm/values-prod.yaml` holds the Helm values for production. Use it with `params/prod.json` (DEPLOY.md step 11).
 It sets:
 
-- **SmithDB in cluster mode** on the SmithDB nodes, with autoscaling limits that fit `SmithdbMaxSize`. See
-  [Sizing](#sizing).
+- **SmithDB in cluster mode**, with its cache on the local NVMe of the SmithDB nodes, and autoscaling limits
+  that fit `SmithdbMaxSize`. See [Sizing](#sizing).
 - **2 frontend replicas.** The chart already runs 2 or more replicas of `backend`, `platformBackend` and
   `ingestQueue`.
 - **PodDisruptionBudgets** (`minAvailable: 1`) on these four components. When the Cluster Autoscaler or a node

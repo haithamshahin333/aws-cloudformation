@@ -661,7 +661,8 @@ in a command line. Temporary files go in a private folder, which you delete at t
    kubectl label namespace langsmith pod-security.kubernetes.io/enforce=privileged
    ```
 
-2. Create the StorageClass for the SmithDB cache disk:
+2. Create the StorageClass for the SmithDB cache disk. `helm/values.yaml` uses it. `helm/values-prod.yaml` puts the
+   cache on the local NVMe of the SmithDB nodes instead, so production does not use it:
 
    ```bash
    kubectl apply -f - <<'EOF'

@@ -152,7 +152,7 @@ helm/values-prod.yaml   Production Helm values: SmithDB cluster mode, more repli
 - **dev sizes** (the parameter defaults): 4 general nodes, 1 SmithDB node, 1 sandbox node, two single-AZ burstable
   RDS instances, two single-node caches, the ALB and the EKS control plane.
 - **prod sizes** (`params/prod.json`): more and larger nodes, Multi-AZ RDS (double the instance cost), two-node
-  caches, and longer backup and log retention. SmithDB in cluster mode adds a cache disk with 7000 IOPS for each
-  query, ingestion and compaction worker pod.
+  caches, and longer backup and log retention. The SmithDB nodes keep their cache on local NVMe, so SmithDB needs
+  no extra EBS disks.
 - Each interface VPC endpoint costs money in each Availability Zone. If your network team already supplies the
   endpoints, keep `CreateVpcEndpoints=false`.
