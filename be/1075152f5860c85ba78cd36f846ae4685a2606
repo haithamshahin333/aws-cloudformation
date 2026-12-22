@@ -1,0 +1,31 @@
+helm/values-prod.yaml
+  s_dc5170a7c7beb3::t_6a571ec2d12845 1-65
+README.md
+  s_dc5170a7c7beb3::t_3eb3aad39b0a37 147,155-156
+docs/DEPLOY.md
+  s_dc5170a7c7beb3::t_5eb3af2b74a799 227,546-547,574-575,906-907,1016-1024,1029-1032
+docs/REFERENCE.md
+  s_dc5170a7c7beb3::t_b9d159c3b9796f 78,88,90,93-94,106-134,725-750,896
+params/prod.json
+  s_dc5170a7c7beb3::t_3ee8ce7cbdc6aa 19-21,25,34,36
+templates/base.yaml
+  s_dc5170a7c7beb3::t_dd31954fcecf82 567-568
+templates/cluster.yaml
+  s_dc5170a7c7beb3::t_c69121e8ef116c 80
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "be1075152f5860c85ba78cd36f846ae4685a2606",
+  "prompts": {},
+  "sessions": {
+    "s_dc5170a7c7beb3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6decd368-f3d5-484f-b324-8ebf1ce738ad",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "haithamshahin333 <42976403+haithamshahin333@users.noreply.github.com>"
+    }
+  }
+}
