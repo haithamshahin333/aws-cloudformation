@@ -564,7 +564,8 @@ Resources:
       Engine: valkey
       UserIds: [!Ref CoreAppUser]
 
-  # LangSmith core cache. Cluster mode stays disabled: the chart uses several Redis DB indexes.
+  # LangSmith core cache. Cluster mode stays disabled: LangSmith supports a standalone cache, and only a
+  # standalone cache lets other LangSmith features use their own DB numbers on it (a cluster has DB 0 only).
   CoreRedis:
     Type: AWS::ElastiCache::ReplicationGroup
     DeletionPolicy: Delete

@@ -1,0 +1,65 @@
+# Production overlay for LangSmith chart 0.18.20. Use it with params/prod.json.
+# Apply it after the base values (DEPLOY.md step 11):
+#   helm upgrade --install langsmith ... -f build/values.yaml -f helm/values-prod.yaml
+# It has no placeholders. Values in this file replace the same keys in build/values.yaml.
+
+# ---------------------------------------------------------------- SmithDB
+# Dev (helm/values.yaml): topology "unified", one SmithDB pod for ingestion, query and compaction.
+# Production: topology "cluster", each part runs as its own Deployment and scales on its own.
+# Tier "small" per replica: ingestion 4 CPU / 8 GiB / 100 GiB cache, query 4 / 8 / 200 GiB,
+# compaction 2 / 4, compaction worker 8 / 16 / 100 GiB, cluster manager 0.25 / 0.25.
+# For a bigger tier, also raise SmithdbInstanceType in the parameter file.
+smithdb:
+  topology: cluster
+  resourceTier: small
+  # Every part runs on the SmithDB node group (label and taint from templates/cluster.yaml).
+  query:
+    deployment:
+      nodeSelector: { langsmith-nodepool/smithdb: "true" }
+      tolerations:
+        - { key: langsmith-nodepool/smithdb, operator: Equal, value: "true", effect: NoSchedule }
+    autoscaling:
+      hpa: { enabled: true, minReplicas: 1, maxReplicas: 2 }
+  ingestion:
+    deployment:
+      nodeSelector: { langsmith-nodepool/smithdb: "true" }
+      tolerations:
+        - { key: langsmith-nodepool/smithdb, operator: Equal, value: "true", effect: NoSchedule }
+    autoscaling:
+      hpa: { enabled: true, minReplicas: 1, maxReplicas: 2 }
+  compaction:
+    deployment:
+      nodeSelector: { langsmith-nodepool/smithdb: "true" }
+      tolerations:
+        - { key: langsmith-nodepool/smithdb, operator: Equal, value: "true", effect: NoSchedule }
+  compactionWorker:
+    deployment:
+      nodeSelector: { langsmith-nodepool/smithdb: "true" }
+      tolerations:
+        - { key: langsmith-nodepool/smithdb, operator: Equal, value: "true", effect: NoSchedule }
+    autoscaling:
+      hpa: { enabled: true, minReplicas: 1, maxReplicas: 2 }
+  clusterManager:
+    deployment:
+      nodeSelector: { langsmith-nodepool/smithdb: "true" }
+      tolerations:
+        - { key: langsmith-nodepool/smithdb, operator: Equal, value: "true", effect: NoSchedule }
+
+# ---------------------------------------------------------------- LangSmith services
+# The chart runs backend 2, platformBackend 3 and ingestQueue 3 replicas. Add a second frontend.
+# A PodDisruptionBudget (minAvailable 1) keeps one replica running while a node drains.
+# Do not enable one on a component with 1 replica: the node cannot drain.
+frontend:
+  deployment:
+    replicas: 2
+  pdb:
+    enabled: true
+backend:
+  pdb:
+    enabled: true
+platformBackend:
+  pdb:
+    enabled: true
+ingestQueue:
+  pdb:
+    enabled: true

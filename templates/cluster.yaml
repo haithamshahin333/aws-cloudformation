@@ -77,7 +77,7 @@ Parameters:
   EbsKmsKeyArn: { Type: String, Default: "", Description: "KMS key for node disks. Blank = the account's default EBS key." }
 
   # ---------------------------------------------------------------- versions and switches
-  KubernetesVersion: { Type: String, Default: "1.35" }
+  KubernetesVersion: { Type: String, Default: "1.36" }
   RedisEngineVersion: { Type: String, Default: "8.2", Description: "Valkey version (JuiceFS cache)." }
   CreateLoadBalancer:
     Type: String

@@ -224,7 +224,7 @@ Use the tools of your registry, or the LangChain guide
 | `docker.io/langchain/smithdb:0.18.2026120701` | LangSmith (SmithDB) |
 | `docker.io/langchain/sandbox-host:0.18.2026120701` | LangSmith (sandboxes) |
 | `public.ecr.aws/eks/aws-load-balancer-controller:v3.7.1` | AWS Load Balancer Controller |
-| `registry.k8s.io/autoscaling/cluster-autoscaler:v1.35.0` | Cluster Autoscaler |
+| `registry.k8s.io/autoscaling/cluster-autoscaler:v1.36.2` | Cluster Autoscaler |
 | `docker.io/envoyproxy/gateway:v1.10.1` | Envoy Gateway |
 | `docker.io/envoyproxy/envoy:distroless-v1.40.2` | Envoy Gateway (the proxy) |
 | `docker.io/postgres:18-alpine` | The Job that creates the database users ([step 8](#step-8-create-the-secrets-and-the-database-users)) |
@@ -543,7 +543,8 @@ params/<Prefix>.json` runs them in sequence. With service roles, set both `IAM_S
 **Who:** the platform team, on the **admin machine**, with the cluster admin role (`AdminRoleArn`).
 
 You install every chart directly from its upstream repository. This repository supplies only one file for the
-Helm side: `helm/values.yaml`, the LangSmith values for this infrastructure.
+Helm side: `helm/values.yaml`, the LangSmith values for this infrastructure. With `params/prod.json`, also
+`helm/values-prod.yaml`, the production values (step 11).
 
 **The admin machine needs:**
 
@@ -570,8 +571,8 @@ change only the registry.
 | `cluster-autoscaler` | `https://kubernetes.github.io/autoscaler` | 9.59.0 |
 | `gateway-helm` (Envoy Gateway) | `oci://docker.io/envoyproxy/gateway-helm` | 1.10.1 |
 
-The Cluster Autoscaler minor version must match the Kubernetes minor version (1.35). Chart 9.59.0 runs Cluster
-Autoscaler 1.35.
+The Cluster Autoscaler minor version must match the Kubernetes minor version (1.36). No chart release runs
+Cluster Autoscaler 1.36, so step 10 installs chart 9.59.0 and sets the image tag to `v1.36.2`.
 
 If the admin machine cannot reach the chart repositories, run `helm pull` with the same repository and version on
 a computer with internet access. Copy the `.tgz` files to the admin machine. Then, in steps 10 and 11, give the
@@ -902,7 +903,8 @@ bucket names and region.
      --set autoDiscovery.clusterName="$PREFIX" \
      --set awsRegion="$AWS_REGION" \
      --set rbac.serviceAccount.name=cluster-autoscaler \
-     --set image.repository="$REGISTRY/registry.k8s.io/autoscaling/cluster-autoscaler"
+     --set image.repository="$REGISTRY/registry.k8s.io/autoscaling/cluster-autoscaler" \
+     --set image.tag=v1.36.2
    ```
 
 4. Install Envoy Gateway and the gateway for LangSmith. Skip this item if `EnableEnvoyGateway=false`.
@@ -1011,13 +1013,23 @@ helm upgrade --install langsmith langchain/langsmith --version 0.18.20 -n langsm
   -f build/values.yaml --timeout 30m --wait
 ```
 
-The first installation takes 10–20 minutes. The chart runs the database migrations first.
+With `params/prod.json`, also give the production values. They must come after `build/values.yaml`:
+
+```bash
+helm upgrade --install langsmith langchain/langsmith --version 0.18.20 -n langsmith \
+  -f build/values.yaml -f helm/values-prod.yaml --timeout 30m --wait
+```
+
+Use the same files in every later `helm upgrade`. The first installation takes 10–20 minutes. The chart runs the
+database migrations first.
 
 The chart requests about 12 vCPU and 24 GiB on the general nodes. The default general node group
 (4 × `m7i.xlarge`) has room for this. If you use fewer or smaller general nodes, some pods stay `Pending`.
 
-SmithDB runs one pod on its own node. `helm/values.yaml` sets its update strategy to `Recreate`, so an upgrade
-that changes SmithDB stops the old pod before it starts the new one. Traces are not available for that time.
+With `helm/values.yaml` only, SmithDB runs one pod on its own node. Its update strategy is `Recreate`, so an upgrade
+that changes SmithDB stops the old pod before it starts the new one. Traces are not available for that time. With
+`helm/values-prod.yaml`, SmithDB runs as separate Deployments (see
+[REFERENCE.md, Sizing](REFERENCE.md#sizing)).
 
 **If it fails:**
 

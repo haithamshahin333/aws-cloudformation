@@ -144,6 +144,7 @@ params/                 Example parameter files: dev.json (small sizes), prod.js
 scripts/deploy.sh       Deploys one stack, or stacks 2 to 4
 scripts/validate.sh     Checks the templates and the policies. It makes no changes in AWS.
 helm/values.yaml        LangSmith Helm values for this infrastructure, with placeholders for your deployment
+helm/values-prod.yaml   Production Helm values: SmithDB cluster mode, more replicas. Use with params/prod.json
 ```
 
 ## Cost
@@ -151,6 +152,7 @@ helm/values.yaml        LangSmith Helm values for this infrastructure, with plac
 - **dev sizes** (the parameter defaults): 4 general nodes, 1 SmithDB node, 1 sandbox node, two single-AZ burstable
   RDS instances, two single-node caches, the ALB and the EKS control plane.
 - **prod sizes** (`params/prod.json`): more and larger nodes, Multi-AZ RDS (double the instance cost), two-node
-  caches, and longer backup and log retention.
+  caches, and longer backup and log retention. SmithDB in cluster mode adds a cache disk with 7000 IOPS for each
+  query, ingestion and compaction worker pod.
 - Each interface VPC endpoint costs money in each Availability Zone. If your network team already supplies the
   endpoints, keep `CreateVpcEndpoints=false`.
